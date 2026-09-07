@@ -67,6 +67,15 @@ void SystemMonitor::start(int intervalMs)
     // Prime the delta counters without recording a sample: CPU and network are both
     // rate measurements, so the very first read has nothing to compare against and
     // would otherwise push a bogus 0% into the history.
+    //
+    // The baselines are dropped first, not only on the first start. After a stop() the
+    // previous counters are from whenever the window was minimised, and a read that kept
+    // them would compute the average over the whole gap — minutes of idle folded into one
+    // "sample" — or, if that priming read failed, leave the gap to the first recorded
+    // sample and draw it as a spike. Starting from nothing means the reads below record
+    // the counters as they are now and the first sample the chart sees is a real second.
+    m_haveCpuBaseline = false;
+    m_haveNetBaseline = false;
     m_netClock.start();
     readCpuPercent();
     Sample discard;
@@ -78,6 +87,11 @@ void SystemMonitor::start(int intervalMs)
 
 void SystemMonitor::stop()
 {
+    // Everything this class does happens inside poll(), synchronously, on the timer's
+    // tick — no thread, no child process, no request in flight — so stopping the timer
+    // is stopping the monitor. The history is kept: a restore after a short minimise
+    // carries on from the chart the user left, and start() re-primes the rates so the
+    // gap does not show up as a reading.
     m_timer->stop();
 }
 

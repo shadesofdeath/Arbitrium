@@ -6,6 +6,7 @@
 
 #include <QCoreApplication>
 #include <QIcon>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -33,6 +34,22 @@ QString appVersion()
     const QString version = QCoreApplication::applicationVersion();
     return version.isEmpty() ? QString() : QLatin1Char('v') + version;
 }
+
+/// Space, Return and Enter are the keys that press a button.
+bool isActivateKey(const QKeyEvent *e)
+{
+    return e->key() == Qt::Key_Space || e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter;
+}
+
+/// The keyboard focus ring these three buttons share: a hairline in the accent text
+/// colour, inset from the edge, the way FluentToggle recolours its border.
+void drawFocusRing(QPainter *p, const QRectF &r, qreal radius)
+{
+    p->setRenderHint(QPainter::Antialiasing, true);
+    p->setPen(QPen(Theme::Fluent::tokens().accentText, 1.0));
+    p->setBrush(Qt::NoBrush);
+    p->drawRoundedRect(r, radius, radius);
+}
 } // namespace
 
 // ------------------------------------------------------------- window button ---
@@ -43,6 +60,7 @@ FluentWindowButton::FluentWindowButton(Kind kind, QWidget *parent)
 {
     setFixedSize(Theme::Fluent::WindowButtonWidth, Theme::Fluent::TitleBarHeight);
     setAttribute(Qt::WA_Hover, true);
+    setFocusPolicy(Qt::TabFocus);
     connect(Theme::notifier(), &Theme::Notifier::appearanceChanged, this, qOverload<>(&QWidget::update));
 }
 
@@ -57,6 +75,14 @@ void FluentWindowButton::setKind(Kind kind)
 void FluentWindowButton::setCornerRadius(qreal radius)
 {
     m_corner = radius;
+    update();
+}
+
+void FluentWindowButton::setHovered(bool hovered)
+{
+    if (m_hovered == hovered)
+        return;
+    m_hovered = hovered;
     update();
 }
 
@@ -110,6 +136,16 @@ void FluentWindowButton::mouseReleaseEvent(QMouseEvent *e)
     QWidget::mouseReleaseEvent(e);
 }
 
+void FluentWindowButton::keyPressEvent(QKeyEvent *e)
+{
+    if (isActivateKey(e)) {
+        e->accept();
+        Q_EMIT clicked();
+        return;
+    }
+    QWidget::keyPressEvent(e);
+}
+
 void FluentWindowButton::paintEvent(QPaintEvent *)
 {
     const Theme::Fluent::Tokens &t = Theme::Fluent::tokens();
@@ -147,6 +183,9 @@ void FluentWindowButton::paintEvent(QPaintEvent *)
     p.drawPixmap(QPointF(std::round((width() - gs.width()) / 2.0),
                          std::round((height() - gs.height()) / 2.0)),
                  g);
+
+    if (hasFocus())
+        drawFocusRing(&p, QRectF(rect()).adjusted(3.5, 3.5, -3.5, -3.5), 4.0);
 }
 
 // -------------------------------------------------------------- theme button ---
@@ -156,6 +195,7 @@ FluentThemeButton::FluentThemeButton(QWidget *parent)
 {
     setCursor(Qt::PointingHandCursor);
     setAttribute(Qt::WA_Hover, true);
+    setFocusPolicy(Qt::TabFocus);
     refreshGeometry();
     connect(Theme::notifier(), &Theme::Notifier::appearanceChanged, this, &FluentThemeButton::refreshGeometry);
     connect(Theme::notifier(), &Theme::Notifier::typefaceChanged, this, &FluentThemeButton::refreshGeometry);
@@ -212,17 +252,30 @@ void FluentThemeButton::mouseReleaseEvent(QMouseEvent *e)
     m_pressed = false;
     if (e->button() == Qt::LeftButton) {
         e->accept();
-        if (wasPressed && rect().contains(e->pos())) {
-            // The user's own scheme is what is stored; the Fluent shell only reads its
-            // family. Flipping writes the plain member of the other family, so the
-            // classic shell comes back to Dark or Light rather than to a tinted scheme
-            // the user never picked.
-            Theme::setAppearance(Theme::isLightFamily(Theme::appearance()) ? Theme::Appearance::Dark
-                                                                           : Theme::Appearance::Light);
-        }
+        if (wasPressed && rect().contains(e->pos()))
+            flip();
         return;
     }
     QWidget::mouseReleaseEvent(e);
+}
+
+void FluentThemeButton::keyPressEvent(QKeyEvent *e)
+{
+    if (isActivateKey(e)) {
+        e->accept();
+        flip();
+        return;
+    }
+    QWidget::keyPressEvent(e);
+}
+
+void FluentThemeButton::flip()
+{
+    // The user's own scheme is what is stored; the Fluent shell only reads its family.
+    // Flipping writes the plain member of the other family, so the classic shell comes
+    // back to Dark or Light rather than to a tinted scheme the user never picked.
+    Theme::setAppearance(Theme::isLightFamily(Theme::appearance()) ? Theme::Appearance::Dark
+                                                                   : Theme::Appearance::Light);
 }
 
 void FluentThemeButton::paintEvent(QPaintEvent *)
@@ -238,6 +291,8 @@ void FluentThemeButton::paintEvent(QPaintEvent *)
         p.setBrush(t.subtleHover);
         p.drawRoundedRect(rect(), 4.0, 4.0);
     }
+    if (hasFocus())
+        drawFocusRing(&p, QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 4.0);
     p.setPen(Qt::NoPen);
     p.setBrush(t.accent);
     p.drawEllipse(QRectF(ThemePadX, (height() - ThemeDot) / 2.0, ThemeDot, ThemeDot));
@@ -281,6 +336,16 @@ void FluentTitleBar::setMaximized(bool maximized)
     m_maximize->setKind(maximized ? FluentWindowButton::Restore : FluentWindowButton::Maximize);
     // A maximised window has no rounded corner for the close button to respect.
     m_close->setCornerRadius(maximized ? 0.0 : Theme::Fluent::WindowRadius);
+}
+
+QRect FluentTitleBar::maximizeButtonRect() const
+{
+    return m_maximize->geometry().translated(pos());
+}
+
+void FluentTitleBar::setMaximizeHovered(bool hovered)
+{
+    m_maximize->setHovered(hovered);
 }
 
 void FluentTitleBar::resizeEvent(QResizeEvent *e)

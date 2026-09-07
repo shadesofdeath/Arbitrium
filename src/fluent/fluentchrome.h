@@ -41,7 +41,9 @@ public:
     ~FluentChrome() override;
 
     void build(QWidget *card, QWidget *stack) override;
-    int titleBarHeight() const override;
+    QRect titleBarRect() const override;
+    QRect maximizeButtonRect() const override;
+    void setMaximizeHovered(bool hovered) override;
 
     void setMaximized(bool maximized) override;
     void setSelected(const QString &id) override;
@@ -51,6 +53,8 @@ public:
     void setPendingLabel(const QString &label) override;
     void setControlsVisible(bool visible) override;
     void setFilterCounts(int all, int enabled, int changed) override;
+    void setFilterIndex(int filter) override;
+    void setSortActive(bool alphabetical) override;
     void setPending(int count) override;
     void setNotice(const QString &text) override;
     QString searchText() const override;

@@ -17,6 +17,13 @@
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 
+namespace {
+// The handoff's filter order is Tümü · Değiştirilen · Etkin; AppState's is All, Enabled,
+// Changed. Two tables, one each way.
+constexpr int ToFilter[] = {int(Filter::All), int(Filter::Changed), int(Filter::Enabled)};
+constexpr int FromFilter[] = {0, 2, 1};
+} // namespace
+
 FluentChrome::FluentChrome(AppState *state, QObject *parent)
     : Chrome(parent)
     , m_state(state)
@@ -113,11 +120,9 @@ void FluentChrome::build(QWidget *card, QWidget *stack)
     connect(m_pane, &CategoryPane::activated, this, &Chrome::categoryActivated);
     connect(m_pane, &CategoryPane::restorePointRequested, this, &Chrome::restorePointRequested);
     connect(m_pane->search(), &FluentSearchBox::textChanged, this, &Chrome::queryChanged);
-    // The handoff's order is Tümü · Değiştirilen · Etkin; AppState's is All, Enabled, Changed.
-    connect(m_header, &FluentHeader::filterChanged, this, [this](int index) {
-        static const int toFilter[] = {int(Filter::All), int(Filter::Changed), int(Filter::Enabled)};
-        Q_EMIT filterChanged(toFilter[qBound(0, index, 2)]);
-    });
+    connect(m_header, &FluentHeader::filterChanged, this,
+            [this](int index) { Q_EMIT filterChanged(ToFilter[qBound(0, index, 2)]); });
+    connect(m_header, &FluentHeader::sortToggled, this, &Chrome::sortToggled);
     connect(m_header, &FluentHeader::profileRequested, this,
             [this] { Q_EMIT categoryActivated(Sidebar::settingsId()); });
     connect(m_bar, &ApplyBar::journalRequested, this,
@@ -127,8 +132,16 @@ void FluentChrome::build(QWidget *card, QWidget *stack)
 
     connect(Locale::notifier(), &Locale::Notifier::languageChanged, this, &FluentChrome::retranslate);
 
-    static const int fromFilter[] = {0, 2, 1};
-    m_header->setFilterIndex(fromFilter[qBound(0, int(m_state->filter()), 2)]);
+    // The state is the one copy of the filter and the sort; the controls are a view of
+    // it. Read once here — a chrome built after a shell switch inherits whatever the
+    // other shell's controls had set — and followed from then on. Neither setter emits,
+    // so this cannot bounce back through filterChanged() or sortToggled().
+    setFilterIndex(int(m_state->filter()));
+    setSortActive(m_state->alphabetical());
+    connect(m_state, &AppState::filterChanged, this,
+            [this] { setFilterIndex(int(m_state->filter())); });
+    connect(m_state, &AppState::sortChanged, this,
+            [this] { setSortActive(m_state->alphabetical()); });
     setSelected(m_state->selectedCategory());
 }
 
@@ -147,15 +160,35 @@ void FluentChrome::placeRail()
     m_rail->setGeometry(1, 1, m_rail->width(), card->height() - 2);
 }
 
-int FluentChrome::titleBarHeight() const
+QRect FluentChrome::titleBarRect() const
 {
-    return m_titleBar ? m_titleBar->height() : 0;
+    // The content column's bar only. The search box and the rail's first button share
+    // its band on the left and are left to the overlay, which is the point: typing into
+    // the search box during an apply rebuilt the list under the scrim.
+    return m_titleBar ? m_titleBar->geometry() : QRect();
 }
+
+QRect FluentChrome::maximizeButtonRect() const
+{
+    return m_titleBar ? m_titleBar->maximizeButtonRect() : QRect();
+}
+
+void FluentChrome::setMaximizeHovered(bool hovered)
+{
+    if (m_titleBar)
+        m_titleBar->setMaximizeHovered(hovered);
+}
+
+// Every setter below is guarded: the card deletes these widgets as its children when
+// the window closes, and a queued signal — the monitor's sample, a scan finishing — can
+// still land on the chrome between that and its own destruction.
 
 void FluentChrome::setMaximized(bool maximized)
 {
-    m_titleBar->setMaximized(maximized);
-    m_bar->setCornerRadius(maximized ? 0.0 : Theme::Fluent::WindowRadius);
+    if (m_titleBar)
+        m_titleBar->setMaximized(maximized);
+    if (m_bar)
+        m_bar->setCornerRadius(maximized ? 0.0 : Theme::Fluent::WindowRadius);
 }
 
 int FluentChrome::railOf(const QString &id, int preferred) const
@@ -195,6 +228,8 @@ QString FluentChrome::pageLabel(const QString &id) const
 
 void FluentChrome::showRail(int index)
 {
+    if (!m_rail || !m_pane)
+        return;
     m_currentRail = index;
     m_rail->setSelected(index);
 
@@ -226,8 +261,10 @@ void FluentChrome::onRailActivated(int index)
 
 void FluentChrome::setSelected(const QString &id)
 {
+    if (!m_pane)
+        return;
     const int rail = railOf(id, m_currentRail);
-    const bool railChanged = rail != m_currentRail || m_pane == nullptr || m_selected.isEmpty();
+    const bool railChanged = rail != m_currentRail || m_selected.isEmpty();
     m_selected = id;
     m_lastInRail.insert(rail, id);
     if (railChanged)
@@ -237,6 +274,8 @@ void FluentChrome::setSelected(const QString &id)
 
 void FluentChrome::retranslate()
 {
+    if (!m_rail || !m_pane)
+        return;
     QStringList labels;
     for (const Rail &r : std::as_const(m_rails))
         labels.append(Locale::tr(r.labelKey));
@@ -248,11 +287,14 @@ void FluentChrome::retranslate()
 void FluentChrome::setCategoryCount(const QString &id, const QString &text)
 {
     m_counts.insert(id, text);
-    m_pane->setCount(id, text);
+    if (m_pane)
+        m_pane->setCount(id, text);
 }
 
 void FluentChrome::setTitle(const QString &title)
 {
+    if (!m_header)
+        return;
     // A search spans the catalogue and belongs under Tweakler whatever rail was open.
     const QString parent = m_state->searching() ? Locale::tr(QStringLiteral("fluent.rail.tweaks"))
                                                 : railLabel(m_currentRail);
@@ -274,6 +316,8 @@ void FluentChrome::setPendingLabel(const QString &label)
 
 void FluentChrome::composeSubtitle()
 {
+    if (!m_header)
+        return;
     // The classic header draws the pending count as a third, accent-coloured string after
     // a subtitle that ends in a "·" to make room for it. This header has one line, so the
     // two are joined — and the separator dropped when there is nothing to follow it.
@@ -290,50 +334,71 @@ void FluentChrome::composeSubtitle()
 
 void FluentChrome::setControlsVisible(bool visible)
 {
-    m_header->setControlsVisible(visible);
+    if (m_header)
+        m_header->setControlsVisible(visible);
 }
 
 void FluentChrome::setFilterCounts(int all, int enabled, int changed)
 {
-    m_header->setFilterCounts(all, changed, enabled);
+    if (m_header)
+        m_header->setFilterCounts(all, changed, enabled);
+}
+
+void FluentChrome::setFilterIndex(int filter)
+{
+    if (m_header)
+        m_header->setFilterIndex(FromFilter[qBound(0, filter, 2)]);
+}
+
+void FluentChrome::setSortActive(bool alphabetical)
+{
+    if (m_header)
+        m_header->setSortActive(alphabetical);
 }
 
 void FluentChrome::setPending(int count)
 {
-    m_bar->setPending(count);
+    if (m_bar)
+        m_bar->setPending(count);
 }
 
 void FluentChrome::setNotice(const QString &text)
 {
-    m_bar->setNotice(text);
+    if (m_bar)
+        m_bar->setNotice(text);
 }
 
 QString FluentChrome::searchText() const
 {
-    return m_pane->search()->text();
+    return m_pane ? m_pane->search()->text() : QString();
 }
 
 void FluentChrome::setSearchText(const QString &text)
 {
-    m_pane->search()->setText(text);
+    if (m_pane)
+        m_pane->search()->setText(text);
 }
 
 void FluentChrome::clearSearch()
 {
-    m_pane->search()->clearText();
+    if (m_pane)
+        m_pane->search()->clearText();
 }
 
 void FluentChrome::focusSearch()
 {
-    m_pane->search()->focusField();
+    if (m_pane)
+        m_pane->search()->focusField();
 }
 
 void FluentChrome::setSample(const Sample &sample)
 {
-    m_pane->setSample(sample);
+    if (m_pane)
+        m_pane->setSample(sample);
 }
 
 void FluentChrome::setRestorePoint(const QString &text)
 {
-    m_pane->setRestorePoint(text);
+    if (m_pane)
+        m_pane->setRestorePoint(text);
 }

@@ -103,12 +103,13 @@ void JournalPage::reload()
 
         auto *button = new PillButton(PillButton::Ghost, Locale::tr(QStringLiteral("journal.revert")));
 
-        // A line that recorded a whole-key deletion describes one value out of everything
-        // that went with the key, so there is no honest undo to offer. Dimmed rather than
-        // hidden: the write still happened and the log's job is to say so.
-        const bool keyDelete = entry.desired.compare(Registry::DeleteKeySentinel,
-                                                     Qt::CaseInsensitive) == 0;
-        if (keyDelete)
+        // The engine decides what can be undone, and it is the same check revert() runs
+        // — a line that deleted a whole key, a value written inside a key the same apply
+        // deleted, a line whose type it would not write back. This page used to test the
+        // first of those on its own and offered the second, which put a context-menu
+        // verb back with nothing but its icon. Dimmed rather than hidden: the write still
+        // happened and the log's job is to say so.
+        if (!m_engine->canRevert(entry))
             button->setEnabledLook(false);
         else
             connect(button, &PillButton::clicked, this, [this, i] { revert(i); });

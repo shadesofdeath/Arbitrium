@@ -25,6 +25,7 @@
 #include <QVector>
 
 class QProcess;
+class QTimer;
 
 /// One installed package, as reported by this machine.
 struct InstalledApp
@@ -53,6 +54,12 @@ struct InstalledApp
 
 /// Enumerates every installed package in the background and resolves each one's real name
 /// and logo. Cheap enough to simply re-run after a removal rather than patch in place.
+///
+/// Two stages, neither on the GUI thread: PowerShell lists the packages, and then the
+/// manifests are read and the logos decoded in the thread pool — a hundred PNGs is a
+/// visible pause when done on the thread that paints. The result lands through finished()
+/// once both are done; running() is true throughout. A listing that has not answered in
+/// two minutes is killed, reported through failed(), and finished() then carries nothing.
 class DebloatScanner : public QObject
 {
     Q_OBJECT
@@ -61,13 +68,20 @@ public:
     explicit DebloatScanner(QObject *parent = nullptr);
 
     void start();
-    bool running() const { return m_process != nullptr; }
+    bool running() const { return m_process != nullptr || m_decoding; }
 
 Q_SIGNALS:
     void finished(const QVector<InstalledApp> &apps);
+    /// One translated line saying why the scan produced nothing, emitted just before an
+    /// empty finished(). The page shows it where it shows its other notices.
+    void failed(const QString &message);
 
 private:
     QProcess *m_process = nullptr;
+    QTimer *m_timeout = nullptr;
+    QString m_scriptPath;      ///< the running scan's script, from Scratch
+    bool m_decoding = false;   ///< the pool is still on the manifests and logos
+    bool m_timedOut = false;   ///< the child was killed by the timeout, not by itself
 };
 
 namespace DebloatActions {

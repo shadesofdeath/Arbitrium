@@ -29,6 +29,9 @@ public:
 
     int rowCount() const { return m_rowCount; }
 
+    /// An action's script is running.
+    bool busy() const;
+
 Q_SIGNALS:
     void notice(const QString &text);
 

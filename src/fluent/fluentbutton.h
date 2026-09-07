@@ -49,6 +49,8 @@ protected:
     void leaveEvent(QEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
+    /// Space and Return press the button; it takes Tab focus for that.
+    void keyPressEvent(QKeyEvent *) override;
 
 private:
     void refreshGeometry();

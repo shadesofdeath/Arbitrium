@@ -95,6 +95,11 @@ public:
     Filter filter() const { return m_filter; }
     void setFilter(Filter f);
 
+    /// Rows sorted by name rather than in catalogue order. Lives here, next to the
+    /// filter, because both shells show it and a shell switch must not lose it.
+    bool alphabetical() const { return m_alphabetical; }
+    void setAlphabetical(bool on);
+
     QString query() const { return m_query; }
     void setQuery(const QString &q);
     bool searching() const { return !m_query.trimmed().isEmpty(); }
@@ -105,6 +110,7 @@ Q_SIGNALS:
     void pendingChanged();
     void selectionChanged();
     void filterChanged();
+    void sortChanged();
     void queryChanged();
 
 private:
@@ -122,5 +128,6 @@ private:
 
     QString m_category = QStringLiteral("ov");
     Filter m_filter = Filter::All;
+    bool m_alphabetical = false;
     QString m_query;
 };

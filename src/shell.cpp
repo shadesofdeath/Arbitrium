@@ -153,6 +153,23 @@ bool waitForNoShell(int budgetMs)
     return !shellIsUp();
 }
 
+/// Waits up to \a budgetMs for \a process to exit, and answers whether it did.
+///
+/// The same 100ms poll the two waits above use, rather than one WaitForSingleObject
+/// with the whole budget: that call does not pump, and the header's promise that the
+/// window keeps painting throughout was broken for up to four seconds in exactly the
+/// stretch where the taskbar has just gone and Arbitrium is the only thing on screen.
+bool waitForExit(HANDLE process, int budgetMs)
+{
+    for (int waited = 0; waited < budgetMs; waited += PollStepMs) {
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+            return true;
+        pumpUi();
+        Sleep(PollStepMs);
+    }
+    return WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+}
+
 /// The full path of explorer.exe, or an empty string when it is not where it should be.
 ///
 /// Never the bare name. Explorer lives in the Windows directory rather than System32, so a
@@ -413,17 +430,15 @@ Stop stopShell(QString *ownerSid)
     }
 
     bool exited = false;
-    if (asked) {
-        exited = process ? WaitForSingleObject(process, ExitWaitMs) == WAIT_OBJECT_0
-                         : waitForNoShell(ExitWaitMs);
-    }
+    if (asked)
+        exited = process ? waitForExit(process, ExitWaitMs) : waitForNoShell(ExitWaitMs);
 
     // The result of this wait is deliberately not the verdict. It is here to give the
     // kill time to land; whether the desktop is actually free is decided below, by
     // looking at the desktop.
     if (!exited && process) {
         TerminateProcess(process, 1);
-        WaitForSingleObject(process, ForcedExitWaitMs);
+        waitForExit(process, ForcedExitWaitMs);
     }
     if (process)
         CloseHandle(process);

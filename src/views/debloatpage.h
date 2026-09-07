@@ -42,6 +42,9 @@ public:
 
     bool scanning() const { return m_scanning; }
 
+    /// A removal script is running. The scan does not count: it reads and nothing more.
+    bool busy() const;
+
 Q_SIGNALS:
     void notice(const QString &text);
     void scanFinished();

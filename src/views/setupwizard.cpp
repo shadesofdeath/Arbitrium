@@ -50,7 +50,9 @@ SetupWizard::SetupWizard(QWidget *parent)
     root->addWidget(m_titleBar);
     connect(m_titleBar, &TitleBar::minimizeRequested, this, &QWidget::showMinimized);
     connect(m_titleBar, &TitleBar::maximizeToggleRequested, this, &FramelessWindow::toggleMaximize);
-    connect(m_titleBar, &TitleBar::closeRequested, this, [this] { Q_EMIT finished(); });
+    // Through close(), not a direct emit: closeEvent() below is the single exit, so the
+    // × and Alt+F4 cannot disagree about whether setup was completed.
+    connect(m_titleBar, &TitleBar::closeRequested, this, &QWidget::close);
     connect(this, &FramelessWindow::maximizedChanged, m_titleBar, &TitleBar::setMaximized);
 
     m_stack = new QStackedWidget(card());
@@ -71,12 +73,10 @@ SetupWizard::SetupWizard(QWidget *parent)
 
     connect(m_back, &PillButton::clicked, this, [this] { showPage(m_page - 1); });
     connect(m_next, &PillButton::clicked, this, [this] {
-        if (m_page + 1 < PageCount) {
+        if (m_page + 1 < PageCount)
             showPage(m_page + 1);
-        } else {
-            Locale::markSetupComplete();
-            Q_EMIT finished();
-        }
+        else
+            close();   // the last Next finishes the same way the × does
     });
 
     retranslate();
@@ -166,6 +166,19 @@ QWidget *SetupWizard::buildFinishPage()
     layout->addStretch(1);
 
     return page;
+}
+
+void SetupWizard::closeEvent(QCloseEvent *event)
+{
+    // Whatever closed the window — the × button, the last Next, Alt+F4, the taskbar's
+    // close, a shutdown — setup is complete the moment it goes. Marked before finished()
+    // is emitted, because main() destroys this window on that signal and nothing after
+    // it would get the chance. Without the mark, the × path used to bring the wizard back
+    // on every launch; without the emit, Alt+F4 hid the window and left the process
+    // parked in main()'s local event loop with nothing on screen.
+    Locale::markSetupComplete();
+    FramelessWindow::closeEvent(event);
+    Q_EMIT finished();
 }
 
 void SetupWizard::showPage(int index)

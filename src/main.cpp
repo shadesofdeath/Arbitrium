@@ -2,11 +2,13 @@
 #include "actionengine.h"
 #include "catalog.h"
 #include "css.h"
+#include "ed25519.h"
 #include "mainwindow.h"
 #include "migration.h"
 #include "ownership.h"
 #include "preset.h"
 #include "registry.h"
+#include "releasekey.h"
 #include "startup.h"
 #include "views/settingspage.h"
 #include "views/setupwizard.h"
@@ -14,6 +16,7 @@
 #include "i18n.h"
 #include "theme.h"
 #include "tweakengine.h"
+#include "updater.h"
 #include "widgets/buttons.h"
 #include "widgets/splashscreen.h"
 
@@ -26,7 +29,9 @@
 #include <QFile>
 #include <QIcon>
 #include "widgets/dialog.h"
+#include <QLockFile>
 #include <QMouseEvent>
+#include <QStandardPaths>
 #include <QTextStream>
 #include <QTimer>
 
@@ -274,11 +279,13 @@ void runSelfTest(MainWindow &window, const QString &path)
         const QString before = Locale::language();
         const int rowsBefore = settings ? settings->rowCount() : -1;
 
-        Locale::setLanguage(QStringLiteral("en"));
+        // Persist::No on both, as with the typeface swap above: the switch and the
+        // restore used to write the language to QSettings on their way through.
+        Locale::setLanguage(QStringLiteral("en"), Locale::Persist::No);
         const int rowsAfterEn = settings ? settings->rowCount() : -1;
         const QString labelEn = Locale::tr(QStringLiteral("sidebar.settings"));
 
-        Locale::setLanguage(before);
+        Locale::setLanguage(before, Locale::Persist::No);
         const int rowsAfterRestore = settings ? settings->rowCount() : -1;
 
         lines << QStringLiteral("dil degisimi     -> sayfa=%1 satir %2->%3->%4 · en etiket='%5'")
@@ -395,6 +402,28 @@ void runSelfTest(MainWindow &window, const QString &path)
         lines << QStringLiteral("eylem motoru     -> bitti=%1 ok=%2 çıktı='%3'")
                      .arg(done).arg(ok).arg(captured)
               << QStringLiteral("eylem sayısı     -> %1").arg(ActionCatalog::instance().total());
+
+        // The release-signature check, against RFC 8032's first test vector (section
+        // 7.1: the empty message under a known key), then the same signature with one
+        // bit flipped and the same signature over a different message. A verifier that
+        // says yes to the vector and no to both variations is doing arithmetic, not
+        // pattern-matching; one that fails the vector has been built from a TweetNaCl
+        // that is not the published one.
+        {
+            const QByteArray publicKey = QByteArray::fromHex(
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+            const QByteArray signature = QByteArray::fromHex(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33b"
+                "acc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+            QByteArray flipped = signature;
+            flipped[10] = char(flipped[10] ^ 0x01);
+            lines << QStringLiteral("ed25519          -> vektör=%1 bozuk=%2 başka mesaj=%3 anahtar=%4")
+                         .arg(Ed25519::verify(QByteArray(), signature, publicKey))
+                         .arg(Ed25519::verify(QByteArray(), flipped, publicKey))
+                         .arg(Ed25519::verify(QByteArrayLiteral("x"), signature, publicKey))
+                         .arg(ReleaseKey::present() ? QStringLiteral("gömülü")
+                                                    : QStringLiteral("yok"));
+        }
     }
     flush();
 
@@ -514,20 +543,6 @@ int main(int argc, char *argv[])
     parser.addOption(disownOption);
     parser.process(app);
 
-    if (parser.isSet(ownOption) || parser.isSet(disownOption)) {
-        const bool taking = parser.isSet(ownOption);
-        const QString target = taking ? parser.value(ownOption) : parser.value(disownOption);
-        const Ownership::Result result = taking ? Ownership::take(target)
-                                                : Ownership::giveBack(target);
-
-        // No parent: this branch runs before any window exists, so the dialog centres
-        // itself on the screen rather than on an application that is not there.
-        Dialog::inform(nullptr, Locale::tr(QStringLiteral("own.dialogTitle")),
-                       result.summary, Locale::tr(QStringLiteral("apply.close")),
-                       result.detail);
-        return result.ok ? 0 : 1;
-    }
-
     // All four are overrides for this run only. They used to go through the persisting
     // setters, so `--accent #ff0000` to look at a colour, or `--theme light` to take one
     // screenshot, quietly became the look the app opened with from then on.
@@ -546,38 +561,21 @@ int main(int argc, char *argv[])
     }
     if (parser.isSet(themeOption)) {
         // Named, not "light or else dark": the old test made every misspelling mean dark,
-        // so `--theme lite` silently did the opposite of what it asked for.
+        // so `--theme lite` silently did the opposite of what it asked for. The names are
+        // the ones QSettings stores, and Theme owns that spelling — this used to be a
+        // second copy of its table, twelve branches long.
         const QString name = parser.value(themeOption).toLower();
-        if (name == QLatin1String("light"))
-            Theme::setAppearance(Theme::Appearance::Light, Theme::Persist::No);
-        else if (name == QLatin1String("dark"))
-            Theme::setAppearance(Theme::Appearance::Dark, Theme::Persist::No);
-        else if (name == QLatin1String("midnight"))
-            Theme::setAppearance(Theme::Appearance::Midnight, Theme::Persist::No);
-        else if (name == QLatin1String("sepia"))
-            Theme::setAppearance(Theme::Appearance::Sepia, Theme::Persist::No);
-        else if (name == QLatin1String("ocean"))
-            Theme::setAppearance(Theme::Appearance::Ocean, Theme::Persist::No);
-        else if (name == QLatin1String("forest"))
-            Theme::setAppearance(Theme::Appearance::Forest, Theme::Persist::No);
-        else if (name == QLatin1String("dusk"))
-            Theme::setAppearance(Theme::Appearance::Dusk, Theme::Persist::No);
-        else if (name == QLatin1String("rose"))
-            Theme::setAppearance(Theme::Appearance::Rose, Theme::Persist::No);
-        else if (name == QLatin1String("mist"))
-            Theme::setAppearance(Theme::Appearance::Mist, Theme::Persist::No);
-        else if (name == QLatin1String("contrast"))
-            Theme::setAppearance(Theme::Appearance::Contrast, Theme::Persist::No);
-        else if (name == QLatin1String("meadow"))
-            Theme::setAppearance(Theme::Appearance::Meadow, Theme::Persist::No);
-        else if (name == QLatin1String("lilac"))
-            Theme::setAppearance(Theme::Appearance::Lilac, Theme::Persist::No);
+        Theme::Appearance scheme = Theme::Appearance::Dark;
+        if (Theme::parseScheme(name, &scheme))
+            Theme::setAppearance(scheme, Theme::Persist::No);
         else
             qWarning("--theme takes dark, light, midnight, sepia, ocean, forest, dusk, "
                      "rose, mist, contrast, meadow or lilac; ignoring '%s'",
                      qUtf8Printable(name));
     }
 
+    // Before the first dialog, whichever branch below puts it up: the ownership report
+    // used to be shown ahead of this, on Qt's default palette.
     applyPalette(app);
     // Qt's own palette and the tooltip skin are not repainted by our widgets, so they
     // have to be rebuilt whenever the appearance or the accent changes.
@@ -586,14 +584,70 @@ int main(int argc, char *argv[])
     QObject::connect(Theme::notifier(), &Theme::Notifier::accentChanged,
                      &app, [&app] { applyPalette(app); });
 
+    if (parser.isSet(ownOption) || parser.isSet(disownOption)) {
+        const bool taking = parser.isSet(ownOption);
+        const QString target = taking ? parser.value(ownOption) : parser.value(disownOption);
+        const Ownership::Result result = taking ? Ownership::take(target)
+                                                : Ownership::giveBack(target);
+
+        // No parent: this branch runs before any window exists, so the dialog centres
+        // itself on the screen rather than on an application that is not there.
+        Dialog::inform(nullptr, Locale::tr(QStringLiteral("own.dialogTitle")),
+                       result.summary, Locale::tr(QStringLiteral("apply.close")),
+                       result.detail);
+        return result.ok ? 0 : 1;
+    }
+
+    // One instance at a time. Two copies of an elevated program that writes the same
+    // registry keys, the same journal and — through the updater — the same executable
+    // have every chance to collide, and nothing above this line stopped a second one.
+    // The lock lives in the app data folder beside the journal, and is held by this
+    // stack object until main() returns, which is after the window has gone.
+    //
+    // Five seconds of retrying rather than one attempt, because the two ordinary ways a
+    // second copy starts are both handovers: the updater launches the new build and
+    // then quits, and an elevation relaunch does the same, and in each the process
+    // giving way is still releasing its lock as the new one asks. The stale-lock timer
+    // is off so that only the process check decides — a copy that has been open all day
+    // is not stale, and a copy that crashed is found dead by its pid whatever the age.
+    //
+    // --own and --disown are above this on purpose. They are the shell-menu entries,
+    // change one file's owner and exit, touch none of the shared state the lock guards,
+    // and would be refused every time the main window happened to be open.
+    //
+    // --screenshot and --self-test are guarded like any other run, but told on stderr:
+    // both are driven by a script that would otherwise sit behind a modal dialog nobody
+    // is there to dismiss.
+    const bool automated = parser.isSet(shotOption) || parser.isSet(selfTestOption);
+    const QString dataDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    QDir().mkpath(dataDir);
+    QLockFile instanceLock(QDir(dataDir).filePath(QStringLiteral("instance.lock")));
+    instanceLock.setStaleLockTime(0);
+    if (!instanceLock.tryLock(5000)) {
+        if (automated) {
+            qWarning("another instance of Arbitrium is running; not starting");
+            return 1;
+        }
+        Dialog::inform(nullptr, QCoreApplication::applicationName(),
+                       Locale::tr(QStringLiteral("app.alreadyRunning")),
+                       Locale::tr(QStringLiteral("apply.close")));
+        return 0;
+    }
+
+    // What a previous self-update left in the folder goes at a clean exit, not at start:
+    // the .old file is the only copy of the version this one replaced, and a build that
+    // cannot get through its first session should leave it there. Sweeping from the
+    // process being replaced fails on its own image and does nothing, which is intended.
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app,
+                     [] { Updater::sweepPreviousInstall(); });
+
     // Anything an older build wrote in a shape this one no longer knows how to undo is
     // cleared here, before the catalogue is read for the first time.
     Migration::runOnce();
 
     // The splash paints while the window is being built behind it: the catalogue, the
-    // services, the machine's facts. --screenshot and --self-test skip it, because both
-    // are meant to produce a file without a human watching.
-    const bool automated = parser.isSet(shotOption) || parser.isSet(selfTestOption);
+    // services, the machine's facts. --screenshot and --self-test (`automated`, above)
+    // skip it, because both are meant to produce a file without a human watching.
 
     // First launch on this machine: whoever is running it now picks a language and a
     // look before anything else opens. A local event loop blocks main() here exactly

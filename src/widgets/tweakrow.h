@@ -21,6 +21,7 @@
 
 #include <QColor>
 #include <QStringList>
+#include <QVector>
 #include <QWidget>
 
 class AppState;
@@ -60,19 +61,36 @@ private:
         QString badge;            ///< the risk word and its separator; empty when not drawn
         qreal badgeWidth = 0.0;   ///< advance of \a badge, 0 when it is not drawn
         QColor badgeColor;
+        /// What the description's first line leaves for the badge: the widest word any
+        /// position of the row can earn, held whether or not one is drawn — see measure().
+        qreal badgeSlot = 0.0;
         QStringList descLines;    ///< the description (or requirement) wrapped at \a width
         qreal blockHeight = 0.0;  ///< name lines, the gap, description lines
         qreal controlAvail = 0.0; ///< width the control may take under the text; 0 beside it
         qreal controlH = 0.0;     ///< the control's height in the place it gets
     };
     TextLayout measure(int width) const;
+    /// measure(\a width), cached against the width it was last asked for. The layout
+    /// asks heightForWidth several times per pass and the row paints and positions its
+    /// control at the same width again; wrapping two strings word by word on each of
+    /// those, for seven hundred rows, was the cost of every keystroke in the search.
+    /// Only the font, the density, the language and the palette can change the answer
+    /// at a given width, and each of those clears the cache from its signal.
+    const TextLayout &layout(int width) const;
+    void invalidateLayout() { m_layoutWidth = -1; }
     QWidget *trailing() const;
     void positionToggle();
+    /// The badge word the position the state holds earns: Tweak::riskAt(selected).
+    QString currentRisk() const;
+
+    mutable TextLayout m_layout;
+    mutable int m_layoutWidth = -1;   ///< the width m_layout answers; -1 for none
 
     QString m_id;
     QString m_name;
     QString m_desc;
-    QString m_risk;                          ///< "cost" | "unsafe" | empty; see Tweak::risk
+    QVector<QString> m_risks;                ///< per position: "cost" | "unsafe" | empty; see Tweak::riskAt
+    QString m_riskShown;                     ///< the word the layout was last measured with
     bool m_choice = false;
     bool m_applicable = true;
     QString m_requirement;

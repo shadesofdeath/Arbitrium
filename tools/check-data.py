@@ -98,6 +98,14 @@ REGISTRY_TYPES = frozenset(["DWORD", "QWORD", "SZ", "EXPAND_SZ", "MULTI_SZ", "BI
 # for, and flagging it would be this file failing a build over a row that works.
 SENTINELS = frozenset(["delete", "delete_key"])
 
+# The shape of a tweak id: lowercase words and digits joined by single hyphens. Not a
+# parser rule — Catalog::load() takes any string — but a file rule, because an id is the
+# name a preset, the journal and the pending stash all carry, and the two spellings of a
+# CamelCase id that a hand-edit or a case-folding tool can produce would be two different
+# tweaks to every one of them. The 31 WinUtil rows that arrived as wu-WPF… were the only
+# exceptions and are listed under `renamed`, which check 18 keeps honest.
+TWEAK_ID = re.compile(r"\A[a-z0-9]+(-[a-z0-9]+)*\Z")
+
 # What QString::toUInt() and toULongLong() will actually parse. Decimal digits and nothing
 # else: "0x1" and "-1" both come back as 0 without complaint, which is the failure this
 # check is looking for.
@@ -108,9 +116,16 @@ DECIMAL = re.compile(r"\A[0-9]+\Z")
 # key.
 RESULT_TOKEN = re.compile(r"ARB\|([A-Za-z0-9_]+)")
 
-# The two id prefixes isSynthesised() (catalog.cpp:69) reserves for rows this app builds
-# from the machine rather than from catalog.json. A catalogued id must never borrow one.
-SYNTHESISED_PREFIXES = ("svc-", "startup-")
+# The key every service lives under. A catalogue row whose path is exactly this key and
+# whose value is `Start` is writing a service's start type — and that is the Services
+# page's business: appendServices() (catalog.cpp) synthesises a four-position svc-<name>
+# row for every service on the machine, and CONTRIBUTING's "one owner per registry value"
+# rule names this case in so many words. A *driver's* Start is different. The Services
+# page enumerates Win32 services only, so a kernel driver's start type has no other owner,
+# and the drivers the catalogue owns are listed here by name — case-folded, because the
+# registry is. Add to the list in the commit that adds the driver row, not before.
+SERVICE_KEY = re.compile(r"\ASYSTEM\\CurrentControlSet\\Services\\([^\\]+)\Z", re.IGNORECASE)
+DRIVER_START_OWNED = ("beep", "mrxsmb10", "USB", "NetBT", "Tcpip", "Tcpip6")
 
 
 def read_json(path, report):
@@ -408,7 +423,7 @@ def walk(catalog):
 # --------------------------------------------------------------------------------------
 # The checks.
 
-def check_ids(report, catalog):
+def check_ids(report, catalog, prefixes):
     c = report.check(1, "catalog.json — tweak ids are unique and are not synthesised")
     # An id of the wrong JSON type is "" to QJsonValue::toString(), which is the same row
     # check 4 reports as having no id; here it only has to not be counted as one.
@@ -428,19 +443,27 @@ def check_ids(report, catalog):
                     "appears %d times; the last one wins the id index and the rows share "
                     "one switch" % n)
     for tweak_id in sorted(set(ids)):
-        if tweak_id.startswith(SYNTHESISED_PREFIXES):
-            # isSynthesised() (catalog.cpp:69) sends anything with these prefixes past the
+        if tweak_id.startswith(prefixes):
+            # isSynthesised() (catalog.cpp) sends anything with these prefixes past the
             # translation table entirely, on the grounds that its text is Windows' own. A
             # catalogued row that borrowed one would show its Turkish name in all ten
             # languages, which is the mirror of the "boot-" bug the comment above that
-            # function records.
+            # function records. The prefixes are read out of that function — see
+            # read_synthesised_prefixes() for the one this file used to be missing.
             c.error("synthesised prefix", "catalog.json", tweak_id,
                     "starts with a prefix isSynthesised() reserves, so this row would skip "
                     "its own tweak.<id>.name lookup")
+        if not TWEAK_ID.match(tweak_id):
+            # See TWEAK_ID. A row is free to be renamed to fit, but only with its old
+            # spelling added to `renamed` in the same commit — check 18.
+            c.error("id shape", "catalog.json", tweak_id,
+                    "is not lowercase-kebab (%s); presets, the journal and the stash "
+                    "carry ids by exact spelling" % TWEAK_ID.pattern)
     # Printed whether or not anything failed, like every other check's count: the run that
     # hides its numbers the moment something goes wrong is the run you cannot compare
     # against the last one.
-    c.note("%d tweak ids, %d distinct" % (len(ids), len(counts)))
+    c.note("%d tweak ids, %d distinct; %d prefixes reserved by isSynthesised() (%s)"
+           % (len(ids), len(counts), len(prefixes), " ".join(prefixes)))
 
 
 def writes_a_number(kind):
@@ -546,6 +569,28 @@ def read_hives(repo, report):
         report.fatal("hiveFromString() in src/registry.cpp names no hives the validator "
                      "could find; teach tools/check-data.py the new shape")
     return hives
+
+
+def read_synthesised_prefixes(repo, report):
+    """The id prefixes isSynthesised() (catalog.cpp) reserves, read out of its own body.
+
+    These name the rows this app builds from the machine rather than from catalog.json —
+    services, startup entries, scheduled tasks — and a catalogued id must never borrow
+    one. This was a tuple written into this file, ("svc-", "startup-"), and it was wrong:
+    catalog.cpp had reserved "task-" as well, so a catalogued task-… id would have passed
+    check 1 and then skipped its own tweak.<id>.name lookup at run time. Same reason the
+    hive spellings and the language list are read rather than copied.
+    """
+    body = read_source_table(repo / "src/catalog.cpp",
+                             "static bool isSynthesised(const QString &id)", report,
+                             "the synthesised id prefixes", closer="\n}")
+    if body is None:
+        return ()
+    prefixes = tuple(re.findall(r'startsWith\(QLatin1String\("([^"]+)"\)\)', body))
+    if not prefixes:
+        report.fatal("isSynthesised() in src/catalog.cpp names no prefixes the validator "
+                     "could find; teach tools/check-data.py the new shape")
+    return prefixes
 
 
 def check_hives_and_types(report, catalog, hives):
@@ -694,6 +739,17 @@ def check_required_fields(report, catalog):
                             continue
                         require_text(c, "option", o_where, option, "label",
                                      "; the segmented control would draw an empty position")
+                        # The same two words as the row-level field, with the same silence
+                        # for anything else: catalog.cpp reads `risk` on an option the way
+                        # it reads it on the row, so a misspelt level is a position that
+                        # has quietly lost its badge.
+                        if "risk" in option:
+                            counts["option risk"] += 1
+                            if option["risk"] not in ("cost", "unsafe"):
+                                c.error("option", "catalog.json", o_where,
+                                        "`risk` is %r; catalog.cpp accepts only \"cost\" or "
+                                        "\"unsafe\" on an option, as on a row, and silently "
+                                        "drops anything else" % (option["risk"],))
                     default = tweak.get("default", 0)
                     # isinstance(True, int) is true in Python and a bool is not a number to
                     # QJsonValue::toInt() either — it returns the fallback, so `"default":
@@ -746,8 +802,9 @@ def check_required_fields(report, catalog):
                                         "`%s` is %r; toString() reads that as empty, and an "
                                         "empty DWORD is the number 0" % (field, reg[field]))
 
-    c.note("%d categories, %d sections, %d tweaks"
-           % (counts["category"], counts["section"], counts["tweak"]))
+    c.note("%d categories, %d sections, %d tweaks; %d option%s carrying its own `risk`"
+           % (counts["category"], counts["section"], counts["tweak"],
+              counts["option risk"], "" if counts["option risk"] == 1 else "s"))
 
 
 def check_ranges(report, catalog):
@@ -1046,6 +1103,11 @@ def collect_data_keys(catalog, actions, links):
                     # listing it here is what stops check 9 calling it an orphan.
                     if label:
                         keys.add("opt." + label)                 # catalog.cpp:42
+                # The range generator keys each position's unit and displayLabel() looks
+                # it up at draw time; check 17 is what requires the key to exist.
+                spec = tweak.get("range")
+                if isinstance(spec, dict) and text(spec, "unit"):
+                    keys.add("unit." + spec["unit"])
     for section in objects(actions.get("sections")):
         if text(section, "title"):
             keys.add("section." + section["title"])              # action.cpp:32
@@ -1551,6 +1613,195 @@ def check_features(report, features, i18n):
     c.note("%d Features rows" % len(rows))
 
 
+def check_service_start(report, catalog):
+    """No catalogued row writes the Start of a service the Services page synthesises.
+
+    appendServices() (catalog.cpp) builds a svc-<name> row for every Win32 service on the
+    machine, with Start and DelayedAutostart as its two entries, so a catalogue row that
+    also writes Services\\<name>\\Start is a second owner of the same value. The two rows
+    read the same key, disagree about what "default" means — the service row's baseline is
+    how the machine was found, the catalogue row's is what Windows ships — and whichever is
+    applied last wins without either saying so. Nine rows shipped that way (SysMain,
+    DiagTrack, RemoteRegistry, fdPHost and FDResPub, SharedAccess, WinHttpAutoProxySvc,
+    XblGameSave and two vendor telemetry services) while CONTRIBUTING's rule against it
+    had nothing enforcing it. Drivers are the exception, by name: DRIVER_START_OWNED.
+    """
+    c = report.check(15, "catalog.json — no row writes a Services\\<name>\\Start the "
+                         "Services page already owns")
+    owned = frozenset(name.lower() for name in DRIVER_START_OWNED)
+    drivers = 0
+    for _cat, _sec, tweak in walk(catalog):
+        tweak_id = tweak_label(tweak)
+        for i, reg in numbered_reg(tweak):
+            path = reg.get("path") if isinstance(reg.get("path"), str) else ""
+            value = reg.get("value") if isinstance(reg.get("value"), str) else ""
+            match = SERVICE_KEY.match(path)
+            if not match or value.lower() != "start":
+                continue
+            name = match.group(1)
+            if name.lower() in owned:
+                drivers += 1
+                continue
+            c.error("service start", "catalog.json", "%s reg %d" % (tweak_id, i),
+                    "writes Services\\%s\\Start, which the Services page's synthesised "
+                    "svc-%s row already owns; CONTRIBUTING.md: \"Services are synthesised "
+                    "from the machine — do not add a row that writes Services\\<name>\\Start\""
+                    % (name, name))
+    c.note("%d driver Start entries owned by name (%s)"
+           % (drivers, " ".join(DRIVER_START_OWNED)))
+
+
+def check_noop_entries(report, catalog):
+    """Every registry entry writes something different in at least two positions.
+
+    An entry whose data is the same in every position is not a tweak, it is a constant,
+    and a constant does two things wrong at once. Nothing the row is for happens on that
+    key. And the row's state is read back from that key like any other: with `on` and
+    `off` both "1", a machine holding Windows' default reads as applied, and one that has
+    never held the value reads as neither. sec-anonymous-sid shipped RestrictAnonymousSAM
+    that way, on=1 off=1, beside the RestrictAnonymous it actually moved.
+
+    A switch compares each entry's `on` and `off`; a choice compares the same position of
+    every option's data. A range is exempt: its positions are generated from one number
+    and differ by construction.
+    """
+    c = report.check(16, "catalog.json — no registry entry writes the same data in every "
+                         "position")
+    entries = 0
+
+    def same(values):
+        # Folded only for the two sentinels, which the engine reads case-insensitively
+        # (tweakengine.cpp:30-38); real data is compared as written.
+        first = values[0]
+        if first.lower() in SENTINELS:
+            return all(v.lower() == first.lower() for v in values)
+        return all(v == first for v in values)
+
+    for _cat, _sec, tweak in walk(catalog):
+        tweak_id = tweak_label(tweak)
+        shape = tweak_shape(tweak)
+        if shape == "range":
+            continue
+        regs = effective_reg(tweak)
+        if shape == "switch":
+            surviving = {id(r) for r in regs}
+            for i, reg in numbered_reg(tweak):
+                if id(reg) not in surviving:
+                    continue
+                on, off = reg.get("on"), reg.get("off")
+                if not isinstance(on, str) or not isinstance(off, str):
+                    continue      # absent or mistyped: check 4 names it
+                entries += 1
+                if same([off, on]):
+                    c.error("no-op entry", "catalog.json", "%s reg %d" % (tweak_id, i),
+                            "`on` and `off` are both %r; the entry writes the same data "
+                            "whichever way the switch sits, and the row reads as default "
+                            "whenever the value is absent" % on)
+            continue
+        options = [option_data(o) for o in tweak["options"] if isinstance(o, dict)]
+        if len(options) < 2:
+            continue
+        for i in range(len(regs)):
+            column = [d[i] for d in options if i < len(d)]
+            if len(column) != len(options):
+                continue          # a short data array is check 2's
+            entries += 1
+            if same(column):
+                c.error("no-op entry", "catalog.json", "%s reg %d" % (tweak_id, i),
+                        "every option writes %r here; the entry never changes anything and "
+                        "only makes the row's state harder to read" % column[0])
+    c.note("%d entries compared across their positions" % entries)
+
+
+def check_range_units(report, catalog, i18n):
+    """Every unit a range is measured in has its unit.<unit> row in i18n.json.
+
+    catalog.cpp's range generator keeps the unit as a key on each position and
+    TweakOption::displayLabel() joins it to the number at draw time, through Locale::tr —
+    which renders a missing key as itself, so a unit with no row is a slider reading
+    "30 unit.gün". Until the unit was keyed it was pasted into the label as written, and
+    all thirty-five sliders showed their Turkish units in the other nine languages; the
+    keys and this check are the two halves of the fix.
+    """
+    c = report.check(17, "i18n.json — every range unit in the catalogue has its unit key")
+    units = {}
+    for _cat, _sec, tweak in walk(catalog):
+        if tweak_shape(tweak) != "range" or not isinstance(tweak.get("range"), dict):
+            continue
+        unit = tweak["range"].get("unit")
+        if unit is None:
+            continue
+        tweak_id = tweak_label(tweak)
+        if not isinstance(unit, str):
+            c.error("unit", "catalog.json", tweak_id,
+                    "`unit` is %r; toString() reads that as no unit at all" % (unit,))
+            continue
+        if unit:
+            units.setdefault(unit, tweak_id)
+    for unit, first in sorted(units.items()):
+        key = "unit." + unit
+        if key not in i18n:
+            c.error("missing key", "i18n.json", key,
+                    "the unit of %s and any other range measured in %r; displayLabel() "
+                    "would draw the key itself after every number" % (first, unit))
+    c.note("%d distinct units across the range tweaks" % len(units))
+
+
+def check_renamed(report, catalog):
+    """Every pair in `renamed` points from an id that no longer exists to one that does.
+
+    Migration::canonicalTweakId() (migration.cpp) reads this object and puts every id that
+    arrives from outside the running catalogue — a preset, a journal line, the pending
+    stash — through it, one lookup deep. Three ways for the table to lie, and each is a
+    user's file quietly pointing at nothing:
+
+      * a target that is not a live row, so the mapped id is as unknown as the old one;
+      * a source that is still a live row, so a current id gets rewritten to another
+        tweak's — and, because a target must be live, the only way a chain could form;
+      * two sources on one target, so two tweaks' presets collapse into one position.
+
+    Sources are exempt from TWEAK_ID by definition: they are the spellings the rule
+    replaced. Targets are live ids and check 1 already holds them to it.
+    """
+    c = report.check(18, "catalog.json — `renamed` maps retired ids onto live ones")
+    live = {t["id"] for _cat, _sec, t in walk(catalog)
+            if isinstance(t.get("id"), str) and t["id"]}
+    renamed = catalog.get("renamed", {})
+    if not isinstance(renamed, dict):
+        # toObject() on anything else is an empty object: every alias silently gone.
+        c.error("renamed", "catalog.json", "renamed",
+                "is %r, not an object; canonicalTweakId() would read an empty table "
+                "and every old id would go unrecognised" % (renamed,))
+        return
+    targets = collections.Counter()
+    for old, new in sorted(renamed.items()):
+        if not old:
+            c.error("renamed", "catalog.json", "renamed", "an empty source id")
+            continue
+        if not isinstance(new, str) or not new:
+            # toString() makes a non-string an empty target, which migration.cpp drops.
+            c.error("renamed", "catalog.json", old,
+                    "maps to %r, not a non-empty string; the pair is dropped at run time"
+                    % (new,))
+            continue
+        targets[new] += 1
+        if new not in live:
+            c.error("renamed", "catalog.json", old,
+                    "maps to %r, which is not a live tweak id" % new)
+        if old in live:
+            c.error("renamed", "catalog.json", old,
+                    "is still a live tweak id; a current id must never be rewritten")
+        if old == new:
+            c.error("renamed", "catalog.json", old, "maps to itself")
+    for new, n in sorted(targets.items()):
+        if n > 1:
+            c.error("renamed", "catalog.json", new,
+                    "is the target of %d old ids; their presets would collapse into one "
+                    "row" % n)
+    c.note("%d retired id%s aliased onto live rows"
+           % (len(renamed), "" if len(renamed) == 1 else "s"))
+
+
 def read_languages(repo, report):
     """The ten ids from Locale's own table, so an eleventh needs no edit here."""
     body = read_source_table(repo / "src/i18n.cpp", "const QVector<Language> Languages = {",
@@ -1615,12 +1866,13 @@ def main():
     sources = read_sources(repo, report)
     languages = read_languages(repo, report)
     hives = read_hives(repo, report)
+    prefixes = read_synthesised_prefixes(repo, report)
     risky = collect_risk_keys(repo, report)
     group_keys = collect_sidebar_group_keys(repo, report)
     if report.fatal_message:
         return report.emit()
 
-    check_ids(report, catalog)
+    check_ids(report, catalog, prefixes)
     check_option_data(report, catalog)
     check_hives_and_types(report, catalog, hives)
     check_required_fields(report, catalog)
@@ -1641,6 +1893,10 @@ def main():
     check_catalog_translations(report, catalog, i18n)
     check_applications(report, applications, i18n)
     check_features(report, features, i18n)
+    check_service_start(report, catalog)
+    check_noop_entries(report, catalog)
+    check_range_units(report, catalog, i18n)
+    check_renamed(report, catalog)
 
     return report.emit()
 

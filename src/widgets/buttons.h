@@ -36,6 +36,8 @@ protected:
     void leaveEvent(QEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
+    /// Space and Return press the button; it takes Tab focus for that.
+    void keyPressEvent(QKeyEvent *) override;
 
 private:
     void refreshGeometry();
@@ -58,6 +60,12 @@ public:
 
     void setKind(Kind kind);
 
+    /// The hover state told from outside. While the window's native hit-test answers
+    /// HTMAXBUTTON over the maximise button (see FramelessWindow::nativeEvent), Windows
+    /// stops sending that rectangle client mouse messages, so the enter and leave events
+    /// the button paints its hover from never arrive; the window relays them instead.
+    void setHovered(bool hovered);
+
     QSize sizeHint() const override;
 
 Q_SIGNALS:
@@ -70,6 +78,7 @@ protected:
     void mousePressEvent(QMouseEvent *) override;
     void mouseDoubleClickEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
+    void keyPressEvent(QKeyEvent *) override;
 
 private:
     QPixmap glyph() const;

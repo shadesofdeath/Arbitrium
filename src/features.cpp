@@ -1,5 +1,6 @@
 #include "features.h"
 #include "console.h"
+#include "scratch.h"
 #include "winpaths.h"
 
 #include <QDateTime>
@@ -157,6 +158,18 @@ QString scanBody()
         "Write-Output \"ARB-JSON-BEGIN\"\n"
         "Write-Output (ConvertTo-Json -InputObject $result -Compress -Depth 4)\n"
         "Write-Output \"ARB-JSON-END\"\n");
+}
+
+/// One complete line of the script's output as text: UTF-8 first, since the script pins
+/// it, the console's own code page for a line that is not valid UTF-8. Whole lines only
+/// — a read that ends inside a multibyte character would otherwise yield U+FFFD and
+/// flip the whole chunk to the OEM reading.
+QString decodeLine(const QByteArray &bytes)
+{
+    const QString text = QString::fromUtf8(bytes);
+    if (text.contains(QChar::ReplacementCharacter))
+        return Console::decode(bytes);
+    return text;
 }
 
 } // namespace
@@ -325,9 +338,10 @@ QString disableSummary(const QStringList &features)
 Runner::Runner(QObject *parent)
     : QObject(parent)
 {
+    // Only the log lives here; the scripts go through Scratch, where only an
+    // administrator can swap one between the write and the launch.
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(dir);
-    m_scriptPath = dir + QStringLiteral("/features.ps1");
     m_logPath = dir + QStringLiteral("/features.log");
 }
 
@@ -352,8 +366,15 @@ void Runner::start(Job job, const QString &body, int total)
         return;
 
     const QString powershell = WinPaths::powershell();
-    QFile script(m_scriptPath);
-    if (powershell.isEmpty() || !script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QString error;
+    m_scriptPath = powershell.isEmpty()
+                       ? QString()
+                       : Scratch::writeScript(QStringLiteral("features"),
+                                              QString::fromUtf8(Preamble) + QLatin1Char('\n') + body,
+                                              &error);
+    if (m_scriptPath.isEmpty()) {
+        if (!error.isEmpty())
+            qWarning("features: %s", qUtf8Printable(error));
         m_job = job;
         Q_EMIT started(job, total);
         m_job = Job::None;
@@ -362,12 +383,6 @@ void Runner::start(Job job, const QString &body, int total)
         Q_EMIT finished(job, false, 0);
         return;
     }
-    script.write("\xEF\xBB\xBF");
-    script.write(Preamble);
-    script.write("\n");
-    script.write(body.toUtf8());
-    script.write("\n");
-    script.close();
 
     m_job = job;
     m_total = total;
@@ -400,27 +415,24 @@ void Runner::consume()
 {
     if (!m_process)
         return;
-    const QByteArray raw = m_process->readAllStandardOutput();
+    QByteArray raw = m_process->readAllStandardOutput();
     if (raw.isEmpty())
         return;
-    QString text = QString::fromUtf8(raw);
-    if (text.contains(QChar::ReplacementCharacter))
-        text = Console::decode(raw);
-    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-    text.prepend(m_carry);
-    m_carry.clear();
+    // Lines are split on the bytes and decoded whole — see decodeLine(). CR and LF never
+    // occur inside a multibyte UTF-8 sequence, so the split is safe on any read boundary.
+    raw.replace("\r\n", "\n");
+    raw.replace('\r', '\n');
+    m_carry.append(raw);
 
     int from = 0;
     while (true) {
-        const int nl = text.indexOf(QLatin1Char('\n'), from);
-        if (nl < 0) {
-            m_carry = text.mid(from);
+        const int nl = int(m_carry.indexOf('\n', from));
+        if (nl < 0)
             break;
-        }
-        handleLine(text.mid(from, nl - from));
+        handleLine(decodeLine(m_carry.mid(from, nl - from)));
         from = nl + 1;
     }
+    m_carry.remove(0, from);
 }
 
 void Runner::handleLine(const QString &raw)
@@ -475,9 +487,11 @@ void Runner::onFinished(int exitCode)
         return;
     consume();
     if (!m_carry.isEmpty()) {
-        handleLine(m_carry);
+        handleLine(decodeLine(m_carry));
         m_carry.clear();
     }
+    Scratch::discard(m_scriptPath);
+    m_scriptPath.clear();
 
     QFile log(m_logPath);
     if (log.open(QIODevice::Append | QIODevice::Text)) {

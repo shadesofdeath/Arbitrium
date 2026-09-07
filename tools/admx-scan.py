@@ -13,8 +13,9 @@
 # per .admx in --out, each holding the policies that are still candidates: key, value,
 # on/off data (or the listed positions), the supportedOn text, and the name and explanation
 # in every language found. --known takes extra JSON files listing registry values other
-# tweakers write (the shape tools/merge.py in the 0.14.0 research used), so a candidate
-# can also say whether the popular tools already have it.
+# tweakers write — a JSON array of objects, each carrying a `reg` list of {path, value}
+# entries, which is the shape the 0.14.0 research notes were kept in; nothing in tools/
+# produces it — so a candidate can also say whether the popular tools already have it.
 #
 # Read-only, standard library only, and slow enough to notice (three thousand policies,
 # two languages): a maintainer runs it when the catalogue is due a pass, not CI.

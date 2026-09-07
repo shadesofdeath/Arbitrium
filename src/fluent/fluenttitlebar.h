@@ -26,6 +26,11 @@ public:
 
     void setMaximized(bool maximized);
 
+    /// The maximise button's rectangle in the parent's coordinates, and the hover the
+    /// window relays while the native hit-test owns that rectangle — see Chrome.
+    QRect maximizeButtonRect() const;
+    void setMaximizeHovered(bool hovered);
+
     QSize sizeHint() const override;
 
 Q_SIGNALS:
@@ -63,6 +68,9 @@ public:
     /// the top-right corner, is ever told a non-zero value.
     void setCornerRadius(qreal radius);
 
+    /// The hover state told from outside — see WindowButton::setHovered for why.
+    void setHovered(bool hovered);
+
 Q_SIGNALS:
     void clicked();
 
@@ -73,6 +81,7 @@ protected:
     void mousePressEvent(QMouseEvent *) override;
     void mouseDoubleClickEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
+    void keyPressEvent(QKeyEvent *) override;
 
 private:
     Kind m_kind;
@@ -97,10 +106,12 @@ protected:
     void leaveEvent(QEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
+    void keyPressEvent(QKeyEvent *) override;
 
 private:
     QString label() const;
     void refreshGeometry();
+    void flip();
 
     bool m_hovered = false;
     bool m_pressed = false;

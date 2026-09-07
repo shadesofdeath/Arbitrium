@@ -50,7 +50,15 @@ const QVector<Language> &languages();
 void init();
 
 QString language();                 ///< id of the language in use
-void setLanguage(const QString &id); ///< persists, retranslates every open page, no restart
+
+/// Whether setLanguage() writes the choice to QSettings as well as switching to it — the
+/// same switch Theme's setters carry, for the same caller: `--self-test` swaps to English
+/// and back to prove a switch rebuilds the settings page, and with the write it left the
+/// machine's saved language behind it. Everything else the setter does happens either way.
+enum class Persist { Yes, No };
+
+/// Switches every open page to \a id, no restart. Persists unless told not to.
+void setLanguage(const QString &id, Persist persist = Persist::Yes);
 
 bool isRtl();                       ///< true for the current language's own natural direction
 

@@ -2,6 +2,7 @@
 #include "../css.h"
 #include "../theme.h"
 
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -19,10 +20,31 @@ SegmentedControl::SegmentedControl(const QStringList &labels, QWidget *parent)
 {
     setMouseTracking(true);
     setCursor(Qt::ArrowCursor);
+    // Tab, not click: a mouse user never sees the focus ring, a keyboard user always does.
+    setFocusPolicy(Qt::TabFocus);
 
     // Every metric here comes out of the font, so the face changing means measuring again.
     connect(Theme::notifier(), &Theme::Notifier::typefaceChanged, this, [this] { relayout(); });
     relayout();
+}
+
+void SegmentedControl::keyPressEvent(QKeyEvent *e)
+{
+    // Left and Right step the selection, wrapping at neither end: a keyboard user who
+    // holds the key finds the edge rather than the other side of the control.
+    int step = 0;
+    if (e->key() == Qt::Key_Right)
+        step = 1;
+    else if (e->key() == Qt::Key_Left)
+        step = -1;
+    if (step != 0) {
+        if (layoutDirection() == Qt::RightToLeft)
+            step = -step;
+        setCurrentIndex(m_current + step);   // out of range is ignored there
+        e->accept();
+        return;
+    }
+    QWidget::keyPressEvent(e);
 }
 
 qreal SegmentedControl::controlHeight()
@@ -94,6 +116,22 @@ void SegmentedControl::setLabels(const QStringList &labels)
         return;   // a language swap renames segments, it does not add or remove them
     m_labels = labels;
     relayout();
+}
+
+void SegmentedControl::setOptionRisk(int index, const QString &risk)
+{
+    if (index < 0 || index >= m_labels.size())
+        return;
+    // Sized on first use: most controls never carry a mark, and a filter's three
+    // segments have no price to speak of.
+    if (m_risks.size() != m_labels.size())
+        m_risks.resize(m_labels.size());
+    const QString level = (risk == QLatin1String("cost") || risk == QLatin1String("unsafe"))
+                              ? risk : QString();
+    if (m_risks.at(index) == level)
+        return;
+    m_risks[index] = level;
+    update();
 }
 
 void SegmentedControl::setCurrentIndex(int index)
@@ -204,6 +242,14 @@ void SegmentedControl::paintEvent(QPaintEvent *)
                 fg = Color::TextPrimary();
             else if (i == m_hovered)
                 fg = Color::TextMono();
+            // A position with a price keeps its warning colour in every state — idle,
+            // hovered and chosen alike. The row's badge says the word once the position
+            // is chosen; the label says it before, and stops saying it for no state.
+            const QString risk = m_risks.value(i);
+            if (risk == QLatin1String("unsafe"))
+                fg = Color::Danger();
+            else if (risk == QLatin1String("cost"))
+                fg = Color::Warn();
 
             // Centred in the segment's padding box, and elided only when the segment was
             // capped. The box is the label's own width otherwise, and asking for an elision
@@ -219,7 +265,9 @@ void SegmentedControl::paintEvent(QPaintEvent *)
             }
         }
 
-        p.setPen(QPen(Color::BorderControl(), 1.0));
+        // The frame doubles as the focus ring, in the accent, the way ToggleSwitch's
+        // border does: the control has no room for a second outline.
+        p.setPen(QPen(hasFocus() ? Theme::accentInk() : Color::BorderControl(), 1.0));
         p.setBrush(Qt::NoBrush);
         p.drawRoundedRect(QRectF(0.5, y + 0.5, line.width - 1.0, h - 1.0),
                           Metric::ControlRadius, Metric::ControlRadius);

@@ -6,7 +6,7 @@
 
 **Your Windows. Your rules.**
 
-A Windows tweaker that shows its work. 669 tweaks, every service, every scheduled task and
+A Windows tweaker that shows its work. 660 tweaks, every service, every scheduled task and
 every startup entry on your machine — as switches. Nothing is written until you press *Apply*,
 and everything that is written is journalled and reversible.
 
@@ -95,7 +95,7 @@ someone who got tired of that deal.
 </tr>
 </table>
 
-### ⚙️ 669 tweaks that actually apply here
+### ⚙️ 660 tweaks that actually apply here
 
 Not a generic list scraped from a 2016 forum post. Arbitrium checks each tweak against **your**
 Windows build. A setting Microsoft retired three versions ago isn't quietly presented as a working
@@ -117,12 +117,12 @@ reading.
 |---|---|
 | **System** · 86 | Core behaviour, lock screen, sign-in, shell policy, AI and cloud features |
 | **File Explorer** · 77 | Extensions, panes, Home and Gallery, launch target, Start menu |
-| **Privacy** · 194 | Telemetry, diagnostics, advertising ID, activity history, app permissions |
+| **Privacy** · 192 | Telemetry, diagnostics, advertising ID, activity history, app permissions |
 | **Visual Effects** · 35 | Animations, transparency, shadows, thumbnails |
-| **Memory & CPU** · 33 | Paging, caching, prefetch, scheduling, gaming |
-| **Windows Update** · 34 | Deferral, drivers, delivery optimisation, restart behaviour |
-| **Network & Internet** · 37 | DNS, IPv6, Teredo, discovery, metered connections |
-| **Security hardening** · 46 | SMB, LSA, PowerShell logging, legacy protocols, SmartScreen |
+| **Memory & CPU** · 32 | Paging, caching, prefetch, scheduling, gaming |
+| **Windows Update** · 32 | Deferral, drivers, delivery optimisation, restart behaviour |
+| **Network & Internet** · 35 | DNS, IPv6, Teredo, discovery, metered connections |
+| **Security hardening** · 44 | SMB, LSA, PowerShell logging, legacy protocols, SmartScreen |
 | **Cleanup** · 24 | Storage Sense, temp, component store, event logs |
 | **Startup** · 30 | Sign-in behaviour, Num Lock, lock screen |
 | **Context menu** · 20 | Take Ownership, run as different user, cascading power plans, and more |
@@ -258,7 +258,7 @@ being one click from making one, is the part software can honestly do for you.
 
 ## Every word, in ten languages
 
-Not just the buttons — **everything**. All 669 tweak names and descriptions, every service state,
+Not just the buttons — **everything**. All 660 tweak names and descriptions, every service state,
 every action, every label on the dashboard, every line in the log.
 
 🇹🇷 Türkçe · 🇬🇧 English · 🇩🇪 Deutsch · 🇫🇷 Français · 🇪🇸 Español · 🇮🇹 Italiano · 🇵🇹 Português · 🇵🇱 Polski · 🇷🇺 Русский · 🇸🇦 العربية
@@ -280,8 +280,8 @@ Because a tool you'll actually open should be worth looking at.
   (Ocean, Forest, Dusk, Rose) and four lights (Mist, High contrast at AAA, Meadow, Lilac), each a
   full palette rather than an inversion, every one measured for contrast
 - **Eight accent colours** you can pick, applied across the whole interface
-- **Six typefaces** to choose from, and **four text sizes**, because not everyone runs a 4K panel
-  at 100%
+- **Seven typefaces** to choose from — six carried inside the executable, plus the system's own
+  Segoe UI — and **four text sizes**, because not everyone runs a 4K panel at 100%
 - A **frameless window** with smooth scrolling and animation everywhere it earns its place — and
   its own dialogs, so nothing on screen looks like a different program interrupting this one
 
@@ -357,6 +357,24 @@ command fails. One that is prints back the repository and the workflow file that
 commit itself one `--format json` away — and that repository is the one you are reading, which is a
 better reason to press **Run anyway** than a certificate would have given you.
 
+**The signature tells the updater the same thing.** A signed release carries a fourth asset,
+`Arbitrium-vX.Y.Z-win64.sha256.sig`: an Ed25519 signature over the exact bytes of the sums file,
+made in the publish job with a key that lives in a repository secret and nowhere a token can reach.
+The public half is compiled into the app (`src/releasekey.h`), and an app built with one refuses a
+release whose signature is missing or does not verify — before the executable is even downloaded.
+A leaked token, a compromised action or a TLS-inspecting proxy can replace the executable and the
+sums together and still not produce an update that installs. To check one by hand, with the public
+key from `src/releasekey.h` in `key.b64`:
+
+```bash
+{ printf 'MCowBQYDK2VwAyEA'; cat key.b64; } | base64 -d > key.der
+openssl pkey -pubin -inform DER -in key.der -out key.pem
+base64 -d Arbitrium-vX.Y.Z-win64.sha256.sig > sig.bin
+openssl pkeyutl -verify -pubin -inkey key.pem -rawin -in Arbitrium-vX.Y.Z-win64.sha256 -sigfile sig.bin
+```
+
+Until a key is in the source, the sums check is integrity only and the update offer says so.
+
 ---
 
 ## Building from source
@@ -371,8 +389,9 @@ cmake --build build --parallel
 ```
 
 The tree builds with zero warnings under `-Wall -Wextra -Wshadow`, and it should stay that way.
-The three data files the application is built around — the tweak catalogue, the actions and the
-translations — have a checker of their own that needs nothing but Python:
+The six data files the application is built around — the tweak catalogue, the actions, the God
+Mode links, WinUtil's two catalogues and the translations — have a checker of their own, eighteen
+checks that need nothing but Python:
 
 ```powershell
 python tools/check-data.py

@@ -5,7 +5,9 @@
 
 #include <cmath>
 
+#include <QFocusEvent>
 #include <QHelpEvent>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QTimer>
@@ -49,6 +51,8 @@ IconRail::IconRail(QWidget *parent)
     setMouseTracking(true);
     setCursor(Qt::PointingHandCursor);
     setAttribute(Qt::WA_Hover, true);
+    // Tab, not click: the focus cursor is for the keyboard user.
+    setFocusPolicy(Qt::TabFocus);
 
     m_slide = new QVariantAnimation(this);
     m_slide->setDuration(SlideMs);
@@ -181,6 +185,46 @@ void IconRail::mouseReleaseEvent(QMouseEvent *e)
     QWidget::mouseReleaseEvent(e);
 }
 
+void IconRail::focusInEvent(QFocusEvent *e)
+{
+    // The cursor starts on the selected button, so Space on a freshly focused rail
+    // does nothing surprising and one arrow press moves from where the user already is.
+    m_focus = m_selected;
+    QWidget::focusInEvent(e);   // repaints
+}
+
+void IconRail::keyPressEvent(QKeyEvent *e)
+{
+    // The order the cursor walks: the entries top to bottom, then the cog at the foot.
+    const int last = m_entries.size();   // the cog's position in that walk
+    const auto position = [last](int index) { return index < 0 ? last : index; };
+    const auto indexAtPosition = [last](int pos) { return pos == last ? -1 : pos; };
+
+    switch (e->key()) {
+    case Qt::Key_Space:
+    case Qt::Key_Return:
+    case Qt::Key_Enter:
+        e->accept();
+        if (m_focus != -2)
+            Q_EMIT activated(m_focus);
+        return;
+    case Qt::Key_Up:
+    case Qt::Key_Down: {
+        e->accept();
+        if (m_entries.isEmpty())
+            return;
+        const int step = e->key() == Qt::Key_Down ? 1 : -1;
+        const int pos = qBound(0, position(m_focus == -2 ? m_selected : m_focus) + step, last);
+        m_focus = indexAtPosition(pos);
+        update();
+        return;
+    }
+    default:
+        break;
+    }
+    QWidget::keyPressEvent(e);
+}
+
 bool IconRail::event(QEvent *e)
 {
     if (e->type() == QEvent::ToolTip) {
@@ -228,6 +272,13 @@ void IconRail::paintEvent(QPaintEvent *)
         if (selected) {
             p.setBrush(t.accent);
             p.drawRoundedRect(QRectF(r.left(), r.top() + BarTop, BarW, BarH), BarRadius, BarRadius);
+        }
+        // The keyboard cursor: a hairline ring in the colour FluentToggle's focused
+        // border takes, on the one button the arrows have walked to.
+        if (hasFocus() && index == m_focus) {
+            p.setPen(QPen(t.accentText, 1.0));
+            p.setBrush(Qt::NoBrush);
+            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), Radius, Radius);
         }
         if (entry.glyph) {
             const QPixmap glyph = FluentIcons::draw(*entry.glyph,

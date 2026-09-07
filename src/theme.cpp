@@ -887,6 +887,19 @@ Appearance schemeFromString(const QString &name)
     return Appearance::Dark;   // the default, and the fallback for anything unrecognised
 }
 
+bool parseScheme(const QString &name, Appearance *out)
+{
+    // A round trip rather than a second table: schemeFromString answers Dark for both
+    // "dark" and a misspelling, and only the spelling that comes back unchanged is one it
+    // actually recognised. Preset::load makes the same test, for the same reason.
+    const Appearance scheme = schemeFromString(name);
+    if (schemeToString(scheme) != name)
+        return false;
+    if (out)
+        *out = scheme;
+    return true;
+}
+
 QColor solveInk(Appearance a);   // defined with accentInk() below
 
 namespace Fluent {

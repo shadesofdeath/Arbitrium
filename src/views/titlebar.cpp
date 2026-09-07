@@ -67,6 +67,16 @@ void TitleBar::setMaximized(bool maximized)
     m_maximize->setKind(maximized ? WindowButton::Restore : WindowButton::Maximize);
 }
 
+QRect TitleBar::maximizeButtonRect() const
+{
+    return m_maximize->geometry().translated(pos());
+}
+
+void TitleBar::setMaximizeHovered(bool hovered)
+{
+    m_maximize->setHovered(hovered);
+}
+
 void TitleBar::resizeEvent(QResizeEvent *e)
 {
     QWidget::resizeEvent(e);

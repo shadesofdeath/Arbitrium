@@ -3,6 +3,7 @@
 #include "sidebar.h"
 #include "statusbar.h"
 #include "titlebar.h"
+#include "../appstate.h"
 #include "../widgets/searchfield.h"
 
 #include <QHBoxLayout>
@@ -68,84 +69,136 @@ void ClassicChrome::build(QWidget *card, QWidget *stack)
     connect(m_header, &ContentHeader::sortToggled, this, &Chrome::sortToggled);
     connect(m_statusBar, &StatusBar::applyRequested, this, &Chrome::applyRequested);
     connect(m_statusBar, &StatusBar::revertRequested, this, &Chrome::revertRequested);
+
+    // The state is the one copy of the filter and the sort; the controls are a view of
+    // it. Read once here — a chrome built after a shell switch inherits whatever the
+    // other shell's controls had set — and followed from then on. Both setters swallow
+    // their control's own signal, so this cannot bounce back through filterChanged().
+    setFilterIndex(int(m_state->filter()));
+    setSortActive(m_state->alphabetical());
+    connect(m_state, &AppState::filterChanged, this,
+            [this] { setFilterIndex(int(m_state->filter())); });
+    connect(m_state, &AppState::sortChanged, this,
+            [this] { setSortActive(m_state->alphabetical()); });
 }
 
-int ClassicChrome::titleBarHeight() const
+QRect ClassicChrome::titleBarRect() const
 {
-    return m_titleBar ? m_titleBar->height() : 0;
+    return m_titleBar ? m_titleBar->geometry() : QRect();
 }
+
+QRect ClassicChrome::maximizeButtonRect() const
+{
+    return m_titleBar ? m_titleBar->maximizeButtonRect() : QRect();
+}
+
+void ClassicChrome::setMaximizeHovered(bool hovered)
+{
+    if (m_titleBar)
+        m_titleBar->setMaximizeHovered(hovered);
+}
+
+// Every setter below is guarded: the card deletes these widgets as its children when
+// the window closes, and a queued signal — the monitor's sample, a scan finishing — can
+// still land on the chrome between that and its own destruction.
 
 void ClassicChrome::setMaximized(bool maximized)
 {
-    m_titleBar->setMaximized(maximized);
+    if (m_titleBar)
+        m_titleBar->setMaximized(maximized);
 }
 
 void ClassicChrome::setSystemSummary(const QString &summary)
 {
-    m_titleBar->setSystemSummary(summary);
+    if (m_titleBar)
+        m_titleBar->setSystemSummary(summary);
 }
 
 void ClassicChrome::setSelected(const QString &id)
 {
-    m_sidebar->setSelected(id);
+    if (m_sidebar)
+        m_sidebar->setSelected(id);
 }
 
 void ClassicChrome::setCategoryCount(const QString &id, const QString &text)
 {
-    m_sidebar->setCategoryCount(id, text);
+    if (m_sidebar)
+        m_sidebar->setCategoryCount(id, text);
 }
 
 void ClassicChrome::setTitle(const QString &title)
 {
-    m_header->setTitle(title);
+    if (m_header)
+        m_header->setTitle(title);
 }
 
 void ClassicChrome::setSubtitle(const QString &subtitle)
 {
-    m_header->setSubtitle(subtitle);
+    if (m_header)
+        m_header->setSubtitle(subtitle);
 }
 
 void ClassicChrome::setPendingLabel(const QString &label)
 {
-    m_header->setPendingLabel(label);
+    if (m_header)
+        m_header->setPendingLabel(label);
 }
 
 void ClassicChrome::setControlsVisible(bool visible)
 {
-    m_header->setControlsVisible(visible);
+    if (m_header)
+        m_header->setControlsVisible(visible);
+}
+
+void ClassicChrome::setFilterIndex(int filter)
+{
+    if (m_header)
+        m_header->setFilterIndex(filter);
+}
+
+void ClassicChrome::setSortActive(bool alphabetical)
+{
+    if (m_header)
+        m_header->setSortActive(alphabetical);
 }
 
 void ClassicChrome::setPending(int count)
 {
-    m_statusBar->setPending(count);
+    if (m_statusBar)
+        m_statusBar->setPending(count);
 }
 
 void ClassicChrome::setSummary(const QString &summary)
 {
-    m_statusBar->setSummary(summary);
+    if (m_statusBar)
+        m_statusBar->setSummary(summary);
 }
 
 void ClassicChrome::setNotice(const QString &text)
 {
-    m_statusBar->setNotice(text);
+    if (m_statusBar)
+        m_statusBar->setNotice(text);
 }
 
 QString ClassicChrome::searchText() const
 {
-    return m_sidebar->search()->text();
+    return m_sidebar ? m_sidebar->search()->text() : QString();
 }
 
 void ClassicChrome::setSearchText(const QString &text)
 {
-    m_sidebar->search()->setText(text);
+    if (m_sidebar)
+        m_sidebar->search()->setText(text);
 }
 
 void ClassicChrome::clearSearch()
 {
-    m_sidebar->search()->clearText();
+    if (m_sidebar)
+        m_sidebar->search()->clearText();
 }
 
 void ClassicChrome::focusSearch()
 {
-    m_sidebar->search()->focusField();
+    if (m_sidebar)
+        m_sidebar->search()->focusField();
 }

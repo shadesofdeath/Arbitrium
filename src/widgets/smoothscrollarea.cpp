@@ -23,10 +23,25 @@ SmoothScrollArea::SmoothScrollArea(QWidget *parent)
     m_anim->setEasingCurve(QEasingCurve::OutCubic);
 }
 
+void SmoothScrollArea::setWidget(QWidget *widget)
+{
+    QScrollArea::setWidget(widget);
+    // QScrollArea::setWidget turns autoFillBackground on for the widget it is given, and
+    // the stylesheet that used to make it transparent again is gone (see applyStyle):
+    // the page would otherwise paint the palette's window colour over the card.
+    if (widget)
+        widget->setAutoFillBackground(false);
+}
+
 void SmoothScrollArea::applyStyle()
 {
-    setStyleSheet(QStringLiteral(R"(
-        QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }
+    // On the bars themselves, not on the area. A sheet set on the area with a descendant
+    // selector is re-polished onto every widget under it — each of the ~700 catalogue
+    // rows and their controls — on every appearance change, for every one of the twelve
+    // areas; the bars are the only thing the sheet ever styled. The area and the viewport
+    // paint nothing of their own (autoFillBackground is off on both, and on the widget
+    // by setWidget above), so the transparent-background rule was doing nothing either.
+    const QString sheet = QStringLiteral(R"(
         QScrollBar:vertical {
             background: transparent;
             width: %1px;
@@ -45,12 +60,15 @@ void SmoothScrollArea::applyStyle()
             background: transparent;
         }
     )")
-                      .arg(Theme::Metric::ScrollBarWidth)
-                      .arg(Theme::Color::ScrollThumb().name(), Theme::Color::Window().name())
-                      // Half the track, so the handle stays a capsule whatever the track
-                      // is widened to. It was a literal 4 next to a literal 8 and the two
-                      // were the same number by coincidence, not by construction.
-                      .arg(Theme::Metric::ScrollBarWidth / 2));
+                              .arg(Theme::Metric::ScrollBarWidth)
+                              .arg(Theme::Color::ScrollThumb().name(), Theme::Color::Window().name())
+                              // Half the track, so the handle stays a capsule whatever
+                              // the track is widened to. It was a literal 4 next to a
+                              // literal 8 and the two were the same number by
+                              // coincidence, not by construction.
+                              .arg(Theme::Metric::ScrollBarWidth / 2);
+    verticalScrollBar()->setStyleSheet(sheet);
+    horizontalScrollBar()->setStyleSheet(sheet);
 }
 
 void SmoothScrollArea::scrollToTop()

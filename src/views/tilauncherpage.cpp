@@ -13,13 +13,16 @@
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMimeData>
+#include <QPointer>
 #include <QSettings>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <iterator>
 
@@ -285,6 +288,8 @@ void TiLauncherPage::applyInputStyle()
     // A QLineEdit is the one place this page steps outside the hand-painted widgets, so it
     // is styled to match them: the surface behind a control, a 1px border, the accent on
     // focus. Rebuilt on a theme change because a stylesheet does not follow the palette.
+    // The sheet lands on the two line edits and nowhere above them, so a theme change
+    // repolishes two widgets rather than the page.
     const QString sheet = QStringLiteral(
         "QLineEdit {"
         "  background: %1;"
@@ -316,11 +321,21 @@ void TiLauncherPage::refreshAvailability()
     m_path->setEnabled(m_available);
     m_args->setEnabled(m_available);
     m_browse->setEnabledLook(m_available);
-    m_launch->setEnabledLook(m_available);
-    m_recentClear->setEnabledLook(m_available);
-    for (const Quick &quick : std::as_const(m_quick))
-        quick.button->setEnabledLook(m_available);
     rebuildRecent();
+    refreshControls();
+}
+
+void TiLauncherPage::refreshControls()
+{
+    // Clearing the recent rows is held back too: it deletes the row a launch in flight
+    // is going to report on.
+    const bool live = m_available && !m_launching;
+    m_launch->setEnabledLook(live);
+    m_recentClear->setEnabledLook(live);
+    for (const Quick &quick : std::as_const(m_quick))
+        quick.button->setEnabledLook(live);
+    for (PillButton *button : std::as_const(m_recentButtons))
+        button->setEnabledLook(live);
 }
 
 void TiLauncherPage::browse()
@@ -367,40 +382,87 @@ void TiLauncherPage::launchFromField()
         Q_EMIT notice(Locale::tr(QStringLiteral("ti.err.noTarget")));
         return;
     }
-    const QString arguments = m_args->text().trimmed();
-    QString resolved;
-    if (launch(target, arguments, nullptr, &resolved))
-        remember(resolved, arguments);
+    launch(target, m_args->text().trimmed(), nullptr, true);
 }
 
-bool TiLauncherPage::launch(const QString &program, const QString &arguments, SettingRow *row,
-                            QString *resolved)
+void TiLauncherPage::launch(const QString &program, const QString &arguments, SettingRow *row,
+                            bool rememberIt)
 {
     if (!m_available) {
         Q_EMIT notice(Locale::tr(QStringLiteral("ti.err.notElevated")));
-        return false;
+        return;
     }
+    // One at a time. The buttons are dimmed while one is in flight; Enter in a field is
+    // not, so this is where a second one is turned away.
+    if (m_launching)
+        return;
 
-    const TrustedInstaller::Result result =
-        TrustedInstaller::launch(program, arguments, QString());
+    m_launching = true;
+    refreshControls();
+
+    // Two hops off the GUI thread, both through the global pool. resolve() first, so the
+    // page can say what it is about to start — the path a bare name became — before the
+    // service start that can take fifteen seconds; then the launch itself. Neither call
+    // touches the page: the results come back through the watchers, on this thread. The
+    // row is held by a QPointer because a language change rebuilds the recent rows while
+    // a launch may still be in flight, and the row it reports on may be gone by then.
+    const QPointer<SettingRow> target(row);
+    auto *resolver = new QFutureWatcher<QString>(this);
+    connect(resolver, &QFutureWatcherBase::finished, this,
+            [this, resolver, program, arguments, target, rememberIt] {
+                const QString resolved = resolver->result();
+                resolver->deleteLater();
+                if (resolved.isEmpty()) {
+                    TrustedInstaller::Result result;
+                    result.summaryKey = QStringLiteral("ti.err.notFound");
+                    result.detail = QDir::toNativeSeparators(program);
+                    finishLaunch(result, program, arguments, target.data(), rememberIt);
+                    return;
+                }
+
+                const QString starting = Locale::tr(QStringLiteral("ti.launching")).arg(resolved);
+                if (target)
+                    target->setDesc(starting);
+                Q_EMIT notice(starting);
+
+                auto *launcher = new QFutureWatcher<TrustedInstaller::Result>(this);
+                connect(launcher, &QFutureWatcherBase::finished, this,
+                        [this, launcher, resolved, arguments, target, rememberIt] {
+                            const TrustedInstaller::Result result = launcher->result();
+                            launcher->deleteLater();
+                            finishLaunch(result, resolved, arguments, target.data(), rememberIt);
+                        });
+                launcher->setFuture(QtConcurrent::run([resolved, arguments] {
+                    return TrustedInstaller::launch(resolved, arguments, QString());
+                }));
+            });
+    resolver->setFuture(QtConcurrent::run([program] { return TrustedInstaller::resolve(program); }));
+}
+
+void TiLauncherPage::finishLaunch(const TrustedInstaller::Result &result, const QString &program,
+                                  const QString &arguments, SettingRow *row, bool rememberIt)
+{
+    m_launching = false;
+    refreshControls();
+
     const QString started = result.ok ? result.program : program;
-    if (resolved)
-        *resolved = started;
+    const QString name = QFileInfo(started).fileName();
+    const QString summary = Locale::tr(result.summaryKey);
 
+    // Both arguments in one call: a file name can carry a %2 of its own ("100%2.exe"),
+    // and a second .arg() would put the pid into it.
     const QString message = result.ok
                                 ? Locale::tr(QStringLiteral("ti.result.launched"))
-                                      .arg(QFileInfo(started).fileName())
-                                      .arg(result.pid)
+                                      .arg(name, QString::number(result.pid))
                                 : (result.detail.isEmpty()
-                                       ? result.summary
-                                       : QStringLiteral("%1 · %2").arg(result.summary, result.detail));
+                                       ? summary
+                                       : QStringLiteral("%1 · %2").arg(summary, result.detail));
 
     if (row)
         row->setDesc(message);
-    Q_EMIT notice(result.ok ? Locale::tr(QStringLiteral("ti.result.notice"))
-                                  .arg(QFileInfo(started).fileName())
-                            : message);
-    return result.ok;
+    Q_EMIT notice(result.ok ? Locale::tr(QStringLiteral("ti.result.notice")).arg(name) : message);
+    if (result.ok && rememberIt)
+        remember(started, arguments);
 }
 
 QVector<TiLauncherPage::Recent> TiLauncherPage::loadRecent()
@@ -453,10 +515,11 @@ void TiLauncherPage::rebuildRecent()
         row->deleteLater();
     }
     m_recentRows.clear();
+    m_recentButtons.clear();
 
     for (const Recent &r : std::as_const(m_recent)) {
         auto *button = new PillButton(PillButton::Ghost, Locale::tr(QStringLiteral("ti.launch")), m_recentList);
-        button->setEnabledLook(m_available);
+        button->setEnabledLook(m_available && !m_launching);
         const QString desc = r.arguments.isEmpty()
                                  ? r.program
                                  : QStringLiteral("%1 · %2").arg(r.program, r.arguments);
@@ -469,6 +532,7 @@ void TiLauncherPage::rebuildRecent()
         m_recentLayout->addWidget(row);
         row->show();
         m_recentRows.append(row);
+        m_recentButtons.append(button);
     }
 
     m_recentHeader->setCount(Locale::tr(QStringLiteral("ti.recent.count")).arg(m_recent.size()));

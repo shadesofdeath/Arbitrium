@@ -3,6 +3,7 @@
 #include "../icons.h"
 #include "../theme.h"
 
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QtMath>
@@ -23,6 +24,8 @@ FluentButton::FluentButton(Variant variant, const QString &text, QWidget *parent
 {
     setCursor(Qt::PointingHandCursor);
     setAttribute(Qt::WA_Hover, true);
+    // Tab, not click: the focus ring is for the keyboard user.
+    setFocusPolicy(Qt::TabFocus);
     refreshGeometry();
 
     connect(Theme::notifier(), &Theme::Notifier::appearanceChanged, this, qOverload<>(&QWidget::update));
@@ -139,6 +142,17 @@ void FluentButton::mouseReleaseEvent(QMouseEvent *e)
     QWidget::mouseReleaseEvent(e);
 }
 
+void FluentButton::keyPressEvent(QKeyEvent *e)
+{
+    if (e->key() == Qt::Key_Space || e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
+        e->accept();
+        if (m_live)
+            Q_EMIT clicked();
+        return;
+    }
+    QWidget::keyPressEvent(e);
+}
+
 void FluentButton::paintEvent(QPaintEvent *)
 {
     const Theme::Fluent::Tokens &t = Theme::Fluent::tokens();
@@ -162,8 +176,16 @@ void FluentButton::paintEvent(QPaintEvent *)
         p.setBrush(fill);
         p.drawRoundedRect(QRectF(0, 0, width(), height()), Radius, Radius);
         fg = t.onAccent;
+        // Keyboard focus, in the text colour a pixel inside the edge: an accent ring on
+        // the accent fill would not show.
+        if (hasFocus()) {
+            p.setPen(QPen(fg, 1.0));
+            p.setBrush(Qt::NoBrush);
+            p.drawRoundedRect(QRectF(1.5, 1.5, width() - 3.0, height() - 3.0), Radius - 1.0, Radius - 1.0);
+        }
     } else {
-        p.setPen(QPen(t.controlBorder, 1.0));
+        // The border doubles as the focus ring, in the accent text colour FluentToggle uses.
+        p.setPen(QPen(hasFocus() ? t.accentText : t.controlBorder, 1.0));
         p.setBrush(hot ? t.controlHover : t.controlBg);
         p.drawRoundedRect(frame, Radius, Radius);
         fg = t.text;

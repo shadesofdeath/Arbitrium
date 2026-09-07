@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <QByteArray>
 #include <QHash>
 #include <QObject>
 #include <QSet>
@@ -110,8 +111,12 @@ struct Split
 Split split(const QVector<Entry> &packages, Manager preference);
 
 /// The exact command lines the run will issue, one per line, for the confirmation dialog
-/// — the same promise the actions page makes: what you read is what runs.
-QString commandSummary(const Split &s, Operation op);
+/// — the same promise the actions page makes: what you read is what runs. An install
+/// whose manager is not there yet starts with a `#` line saying what WinUtil's function
+/// downloads and runs first to put it there; \a wingetPresent and \a chocoPresent are the
+/// page's last probe answers.
+QString commandSummary(const Split &s, Operation op, bool wingetPresent = true,
+                       bool chocoPresent = true);
 
 /// Reads and writes WinUtil's preset format: a JSON array of checkbox keys
 /// ("WPFInstallbrave", …). Only the install keys are written; on import every token is
@@ -186,10 +191,10 @@ private:
     bool m_listing = false;
     bool m_wingetPresent = false;
     bool m_chocoPresent = false;
-    QString m_carry;       ///< an unterminated last line between reads
+    QByteArray m_carry;    ///< an unterminated last line between reads, still as bytes
     QString m_listText;    ///< the ARB-LIST block, for detectInstalled()
     QString m_lastPackage;
-    QString m_scriptPath;
+    QString m_scriptPath;  ///< the running job's script, from Scratch; discarded at the end
     QString m_logPath;
     QString m_transcript;
 };

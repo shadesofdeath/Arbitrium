@@ -1,5 +1,6 @@
 #include "appstate.h"
 #include "catalog.h"
+#include "migration.h"
 #include "tweakengine.h"
 
 #include <QSettings>
@@ -30,12 +31,21 @@ AppState::AppState(TweakEngine *engine, QObject *parent)
     QSettings settings;
     settings.beginGroup(StashGroup);
     const QStringList stashedIds = settings.childKeys();
-    for (const QString &id : stashedIds) {
+    for (const QString &key : stashedIds) {
+        // The stash is keyed by whatever id the build that wrote it used. It is usually
+        // minutes old and written by this very build, but a stash the elevated run never
+        // got to read back — the prompt declined, the app updated — outlives that, and
+        // its ids go through the rename table like every other id from outside the
+        // catalogue. The value is still read under the key it was stored by.
+        const QString id = Migration::canonicalTweakId(key);
         if (!m_on.contains(id))
             continue;
-        // Stashes written before positions existed hold true/false.
-        const QVariant value = settings.value(id);
-        m_on[id] = value.typeId() == QMetaType::Bool ? (value.toBool() ? 1 : 0)
+        // Stashes written before positions existed hold true/false. Compared as text: the
+        // registry backend stores a bool as the string "true"/"false" and hands it back
+        // as a string, so a typeId() == Bool test never held and "true" read as 0.
+        const QString value = settings.value(key).toString();
+        m_on[id] = value == QLatin1String("true")    ? 1
+                   : value == QLatin1String("false") ? 0
                                                      : value.toInt();
     }
     settings.endGroup();
@@ -199,6 +209,14 @@ AppState::StepOutcome AppState::applyOne(const QString &id)
         // another. Reading it back costs one tweak's worth of registry reads and returns
         // early when they agree, which is the ordinary case.
         refreshFromMachine(id);
+    } else if (!result.elevationRequired) {
+        // A failed write can still have moved half of a multi-value tweak, and the row
+        // kept showing the position the user asked for as pending — neither what the
+        // machine holds nor a write that will succeed the same way next time. The
+        // machine's real position is the honest thing to show. An elevation refusal is
+        // different: nothing was written, and the pending set is what carries the choice
+        // across the relaunch.
+        refreshFromMachine(id);
     }
 
     return outcome;
@@ -233,6 +251,14 @@ void AppState::setFilter(Filter f)
         return;
     m_filter = f;
     Q_EMIT filterChanged();
+}
+
+void AppState::setAlphabetical(bool on)
+{
+    if (m_alphabetical == on)
+        return;
+    m_alphabetical = on;
+    Q_EMIT sortChanged();
 }
 
 void AppState::setQuery(const QString &q)

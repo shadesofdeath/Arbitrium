@@ -38,6 +38,17 @@ QString TweakOption::displayLabel() const
     // instead of freezing in whichever one the catalogue was built in.
     if (!labelKey.isEmpty())
         return Locale::tr(labelKey);
+    // A range position is a number and a unit kept apart. The unit is looked up here
+    // rather than when the catalogue was built, for the same reason labelKey exists: a
+    // label assembled at load time keeps the language the app started in. A unit whose
+    // text carries %1 places the number itself ("%1:00" gives "8:00", where the old
+    // "%1 %2" gave "8 :00"); the rest follow the number after a space.
+    if (!unitKey.isEmpty()) {
+        const QString unit = Locale::tr(unitKey);
+        if (unit.contains(QLatin1String("%1")))
+            return unit.arg(label);
+        return label + QLatin1Char(' ') + unit;
+    }
     if (label.isEmpty())
         return label;
     // Every label goes through the lookup, including the ones that start with a digit.
@@ -62,9 +73,14 @@ QString LiveDescription::text() const
         parts << detail;
     if (!stateKey.isEmpty())
         parts << Locale::tr(stateKey);
-    if (!noteKey.isEmpty() || !note.isEmpty())
-        parts << Locale::tr(QStringLiteral("svc.riskPrefix"))
-                     + (noteKey.isEmpty() ? note : Locale::tr(noteKey));
+    if (!noteKey.isEmpty() || !note.isEmpty()) {
+        QString warning = noteKey.isEmpty() ? note : Locale::tr(noteKey);
+        // Only the dependents note carries a number; the hand-written ones take none and
+        // must not have an .arg() run over them, in case a translation contains a %.
+        if (noteArg > 0)
+            warning = warning.arg(noteArg);
+        parts << Locale::tr(QStringLiteral("svc.riskPrefix")) + warning;
+    }
     return parts.join(QStringLiteral(" · "));
 }
 
@@ -95,6 +111,27 @@ QString Tweak::displayDesc() const
     if (isSynthesised(id))
         return desc;
     return Locale::content(QStringLiteral("tweak.") + id + QStringLiteral(".desc"), desc);
+}
+
+QString Tweak::riskAt(int option) const
+{
+    if (!risk.isEmpty())
+        return risk;
+    if (option < 0 || option >= options.size())
+        return {};
+    return options.at(option).risk;
+}
+
+/// "cost" or "unsafe", or nothing. Anything but the two words the row knows how to draw
+/// is treated as no badge at all rather than as a third colour: tools/check-data.py
+/// refuses the typo at push time, and at run time a misspelt level is a row that looks
+/// ordinary, not one that looks broken.
+static QString riskLevel(const QJsonValue &value)
+{
+    const QString risk = value.toString();
+    if (risk == QLatin1String("cost") || risk == QLatin1String("unsafe"))
+        return risk;
+    return {};
 }
 
 QString Section::displayTitle() const
@@ -215,6 +252,7 @@ void Catalog::appendServices()
                                           : QStringLiteral("svc.stopped");
         // A warning belongs on the row, not only in a tooltip nobody hovers.
         t.live.noteKey = service.riskNoteKey;
+        t.live.noteArg = service.riskNoteArg;
         t.tooltip = service.description;
         t.locked = service.locked;
         t.lockReason = service.lockReason;
@@ -223,12 +261,14 @@ void Catalog::appendServices()
             {QStringLiteral("HKLM"), path, QStringLiteral("Start"), QStringLiteral("DWORD"), {}, {}},
             {QStringLiteral("HKLM"), path, QStringLiteral("DelayedAutostart"), QStringLiteral("DWORD"), {}, {}},
         };
-        // Named by key, not by resolved text — see TweakOption::labelKey.
+        // Named by key, not by resolved text — see TweakOption::labelKey. The two
+        // trailing {} are the unit key, which only a range position carries, and the
+        // position's own risk word, which only a catalogued choice does.
         t.options = {
-            {{}, {QStringLiteral("2"), QStringLiteral("0")}, QStringLiteral("svc.opt.auto")},
-            {{}, {QStringLiteral("2"), QStringLiteral("1")}, QStringLiteral("svc.opt.delayed")},
-            {{}, {QStringLiteral("3"), QStringLiteral("0")}, QStringLiteral("svc.opt.manual")},
-            {{}, {QStringLiteral("4"), QStringLiteral("0")}, QStringLiteral("svc.opt.disabled")},
+            {{}, {QStringLiteral("2"), QStringLiteral("0")}, QStringLiteral("svc.opt.auto"), {}, {}},
+            {{}, {QStringLiteral("2"), QStringLiteral("1")}, QStringLiteral("svc.opt.delayed"), {}, {}},
+            {{}, {QStringLiteral("3"), QStringLiteral("0")}, QStringLiteral("svc.opt.manual"), {}, {}},
+            {{}, {QStringLiteral("4"), QStringLiteral("0")}, QStringLiteral("svc.opt.disabled"), {}, {}},
         };
 
         // There is no universal default for a service, so "how this machine was found"
@@ -297,8 +337,8 @@ void Catalog::appendStartup()
                                     ? entry.currentBlob : Startup::enabledBlob();
         const QString disabled = !entry.enabled && !entry.currentBlob.isEmpty()
                                      ? entry.currentBlob : Startup::disabledBlob();
-        t.options = {{{}, {disabled}, QStringLiteral("boot.opt.off")},
-                     {{}, {enabled}, QStringLiteral("boot.opt.on")}};
+        t.options = {{{}, {disabled}, QStringLiteral("boot.opt.off"), {}, {}},
+                     {{}, {enabled}, QStringLiteral("boot.opt.on"), {}, {}}};
 
         // Windows runs a startup entry unless something says otherwise, so "açık" is the
         // default position and a disabled entry is the changed one.
@@ -375,8 +415,8 @@ void Catalog::appendTasks()
         t.locked = task.locked;
         t.lockReason = task.lockReason;
         t.reg = {{Tasks::Hive, task.path, {}, Tasks::Hive, {}, {}}};
-        t.options = {{{}, {QStringLiteral("0")}, QStringLiteral("task.opt.disabled")},
-                     {{}, {QStringLiteral("1")}, QStringLiteral("task.opt.enabled")}};
+        t.options = {{{}, {QStringLiteral("0")}, QStringLiteral("task.opt.disabled"), {}, {}},
+                     {{}, {QStringLiteral("1")}, QStringLiteral("task.opt.enabled"), {}, {}}};
 
         // As found, like a service: some of Windows' own tasks ship disabled, so there is
         // no universal default to measure against, and "etkin" would otherwise count
@@ -457,6 +497,9 @@ void Catalog::load()
                         const QJsonObject oo = ov.toObject();
                         TweakOption option;
                         option.label = oo.value(QStringLiteral("label")).toString();
+                        // A position may carry its own price where the row as a whole
+                        // does not — see TweakOption::risk.
+                        option.risk = riskLevel(oo.value(QStringLiteral("risk")));
 
                         // "data" is one value per registry entry, or a bare string when
                         // the tweak owns a single key.
@@ -484,12 +527,18 @@ void Catalog::load()
                     const QString unit = range.value(QStringLiteral("unit")).toString();
                     const int fallback = range.value(QStringLiteral("default")).toInt(from);
 
+                    // The unit travels as a key and meets the number at draw time — see
+                    // TweakOption::unitKey. Every unit in catalog.json has its unit.<unit>
+                    // row in i18n.json, which tools/check-data.py enforces.
+                    const QString unitKey = unit.isEmpty() ? QString()
+                                                           : QStringLiteral("unit.") + unit;
+
                     t.isRange = true;
                     bool matched = false;
                     for (int v = from; v <= to_; v += step) {
                         TweakOption option;
-                        option.label = unit.isEmpty() ? QString::number(v)
-                                                      : QStringLiteral("%1 %2").arg(v).arg(unit);
+                        option.label = QString::number(v);
+                        option.unitKey = unitKey;
                         option.data.append(QString::number(v));
                         option.data.resize(t.reg.size());
                         for (int i = 1; i < t.reg.size(); ++i)
@@ -529,13 +578,7 @@ void Catalog::load()
                 t.maxBuild = to.value(QStringLiteral("maxBuild")).toInt(0);
                 resolveApplicability(t);
 
-                // Anything but the two words the row knows how to draw is treated as no
-                // badge at all rather than as a third colour: tools/check-data.py refuses
-                // the typo at push time, and at run time a misspelt level is a row that
-                // looks ordinary, not one that looks broken.
-                const QString risk = to.value(QStringLiteral("risk")).toString();
-                if (risk == QLatin1String("cost") || risk == QLatin1String("unsafe"))
-                    t.risk = risk;
+                t.risk = riskLevel(to.value(QStringLiteral("risk")));
 
                 sec.tweaks.append(t);
                 ++m_total;

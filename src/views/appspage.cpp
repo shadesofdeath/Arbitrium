@@ -20,6 +20,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPlainTextEdit>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
 #include <QStandardPaths>
@@ -48,6 +49,21 @@ void tint(QLabel *label, const QFont &font, const QColor &colour)
     QPalette pal = label->palette();
     pal.setColor(QPalette::WindowText, colour);
     label->setPalette(pal);
+}
+
+/// Where a popup of \a size may open so that all of it is on the screen under \a wanted:
+/// a tile at the bottom or the right edge of the display had its popup opening partly
+/// off it, with the buttons the user was after in the part that was cut.
+QPoint clampToScreen(const QPoint &wanted, const QSize &size, const QWidget *fallback)
+{
+    const QScreen *screen = QGuiApplication::screenAt(wanted);
+    if (!screen && fallback)
+        screen = fallback->screen();
+    if (!screen)
+        return wanted;
+    const QRect avail = screen->availableGeometry();
+    return {qBound(avail.left(), wanted.x(), qMax(avail.left(), avail.right() - size.width() + 1)),
+            qBound(avail.top(), wanted.y(), qMax(avail.top(), avail.bottom() - size.height() + 1))};
 }
 
 QString logStyle()
@@ -438,7 +454,7 @@ public:
         m_info->setToolTip(link);
         m_info->setEnabledLook(!link.isEmpty());
         adjustSize();
-        move(globalPos);
+        move(clampToScreen(globalPos, size(), parentWidget()));
         show();
     }
 
@@ -826,7 +842,7 @@ void AppsPage::showSelectionPopup()
                                   showSelectionPopup();
                               });
     const QPoint below = m_selectedButton->mapToGlobal(QPoint(0, m_selectedButton->height() + 4));
-    m_selectionPopup->move(below);
+    m_selectionPopup->move(clampToScreen(below, m_selectionPopup->size(), this));
     m_selectionPopup->show();
 }
 
@@ -1038,7 +1054,9 @@ void AppsPage::runBatch(const QVector<Apps::Entry> &packages, Apps::Operation op
                                     Locale::tr(install ? QStringLiteral("apps.install")
                                                        : QStringLiteral("apps.uninstall")),
                                     Locale::tr(QStringLiteral("actions.cancel")),
-                                    Apps::commandSummary(split, op));
+                                    Apps::commandSummary(split, op,
+                                                         !m_probed || m_wingetPresent,
+                                                         !m_probed || m_chocoPresent));
     if (!go)
         return;
 

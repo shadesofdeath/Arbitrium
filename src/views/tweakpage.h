@@ -25,7 +25,9 @@ public:
     explicit TweakPage(AppState *state, QWidget *parent = nullptr);
 
     /// Replaces the whole list. Sections with no rows are skipped; an all-empty set
-    /// shows \a emptyMessage.
+    /// shows \a emptyMessage. A call that would build the same rows in the same order
+    /// under the same shell and language as the last one is a no-op — the rows read
+    /// their state from AppState live, so nothing about them would differ.
     void setSections(const QVector<Section> &sections, const QString &emptyMessage = {});
 
 private:
@@ -35,4 +37,8 @@ private:
     AppState *m_state = nullptr;
     QVBoxLayout *m_layout = nullptr;
     QWidget *m_body = nullptr;
+    /// What the list on screen was built from: the section titles and row ids in order,
+    /// the shell and the empty message. Cleared on a language change, since the rows
+    /// carry their names and the sections their titles as fixed strings.
+    QString m_signature;
 };

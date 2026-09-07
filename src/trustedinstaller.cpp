@@ -1,10 +1,11 @@
 #include "trustedinstaller.h"
 
-#include "i18n.h"
 #include "registry.h"
+#include "winpaths.h"
 
 #include <QDir>
 #include <QFileInfo>
+#include <QStringList>
 
 #include <vector>
 
@@ -20,11 +21,6 @@
 
 namespace TrustedInstaller {
 namespace {
-
-QString tr(const char *key)
-{
-    return Locale::tr(QString::fromLatin1(key));
-}
 
 #ifdef Q_OS_WIN
 
@@ -66,7 +62,9 @@ void enablePrivilege(const wchar_t *name)
 ///
 /// The service stops itself again after a short idle, so it is started on demand rather
 /// than assumed. QueryServiceStatusEx is what hands back the pid — the CIM query the deep
-/// probe uses would work too, but this keeps the whole launch on the SCM API.
+/// probe uses would work too, but this keeps the whole launch on the SCM API. \a error is
+/// the Win32 step that failed, when one did; a service that simply never reached RUNNING
+/// leaves it empty, and the caller words that case itself.
 DWORD startTrustedInstaller(QString *error)
 {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
@@ -88,7 +86,8 @@ DWORD startTrustedInstaller(QString *error)
     DWORD needed = 0;
 
     // Kick it, ignoring "already running". Then poll up to ~15s: the service can report
-    // START_PENDING for a moment, and a pid only exists once it is actually RUNNING.
+    // START_PENDING for a moment, and a pid only exists once it is actually RUNNING. This
+    // is the wait that keeps launch() off the GUI thread.
     if (!StartServiceW(service, 0, nullptr)) {
         const DWORD err = GetLastError();
         if (err != ERROR_SERVICE_ALREADY_RUNNING)
@@ -111,9 +110,6 @@ DWORD startTrustedInstaller(QString *error)
 
     CloseServiceHandle(service);
     CloseServiceHandle(scm);
-
-    if (!pid && error->isEmpty())
-        *error = tr("ti.err.notRunning");
     return pid;
 }
 
@@ -143,16 +139,44 @@ QString buildCommandLine(const QString &program, const QString &arguments, bool 
 
     // The wrapper cmd is plumbing, not something to show, so it runs windowless; the app
     // `start` opens appears on its own. The empty "" is start's title argument, which it
-    // needs so a quoted path is not mistaken for one.
+    // needs so a quoted path is not mistaken for one. The shell comes from System32, not
+    // from ComSpec: this process is elevated and ComSpec is one more variable anyone in
+    // the session can set.
     *newConsole = false;
-    const QString comspec = QString::fromLocal8Bit(qgetenv("ComSpec"));
-    const QString shell = comspec.isEmpty() ? QStringLiteral("C:\\Windows\\System32\\cmd.exe")
-                                            : comspec;
+    const QString shell = WinPaths::system32() + QStringLiteral("\\cmd.exe");
     QString cmd = QLatin1Char('"') + QDir::toNativeSeparators(shell)
                   + QStringLiteral("\" /c start \"\" \"") + native + QLatin1Char('"');
     if (!arguments.isEmpty())
         cmd += QLatin1Char(' ') + arguments;
     return cmd;
+}
+
+/// Where a bare name is looked for: System32, the Windows folder, then PATH — but only
+/// its absolute entries. SearchPathW with a null path searches the current directory and
+/// this executable's own folder before anything else, which for an elevated process
+/// means a name typed into the field resolves to whatever a program dropped next to it;
+/// a relative PATH entry (a "." left by a careless installer) is the same hole spelled
+/// differently. An explicit list has none of that, and puts the system's own tools first,
+/// the way the SafeProcessSearchMode policy does.
+QString safeSearchPath()
+{
+    QStringList dirs{WinPaths::system32(), WinPaths::windows()};
+    const QStringList entries = qEnvironmentVariable("PATH").split(QLatin1Char(';'), Qt::SkipEmptyParts);
+    for (const QString &raw : entries) {
+        QString dir = raw.trimmed();
+        if (dir.size() >= 2 && dir.startsWith(QLatin1Char('"')) && dir.endsWith(QLatin1Char('"')))
+            dir = dir.mid(1, dir.size() - 2).trimmed();
+        // Absolute is a drive letter with a separator behind it, or a UNC path; anything
+        // else is relative to a directory nobody chose.
+        const bool onDrive = dir.size() >= 3 && dir.at(0).isLetter() && dir.at(1) == QLatin1Char(':')
+                             && (dir.at(2) == QLatin1Char('\\') || dir.at(2) == QLatin1Char('/'));
+        const bool unc = dir.startsWith(QLatin1String("\\\\"));
+        if (!onDrive && !unc)
+            continue;
+        if (!dirs.contains(dir, Qt::CaseInsensitive))
+            dirs << dir;
+    }
+    return dirs.join(QLatin1Char(';'));
 }
 
 #endif   // Q_OS_WIN
@@ -181,35 +205,35 @@ QString resolve(const QString &program)
         return QString();
     const bool hasExtension = !QFileInfo(name).suffix().isEmpty();
 
-    // PATH first, as CreateProcess itself would search it.
+    // The system directories and PATH, in the order safeSearchPath() explains.
     std::vector<wchar_t> buffer(32768);
     const std::wstring wname = name.toStdWString();
-    const DWORD n = SearchPathW(nullptr, wname.c_str(), hasExtension ? nullptr : L".exe",
+    const std::wstring wpath = safeSearchPath().toStdWString();
+    const DWORD n = SearchPathW(wpath.c_str(), wname.c_str(), hasExtension ? nullptr : L".exe",
                                 DWORD(buffer.size()), buffer.data(), nullptr);
     if (n > 0 && n < buffer.size())
         return QString::fromWCharArray(buffer.data(), int(n));
 
-    // Then App Paths, per user and per machine, the value being the full path — often
-    // quoted, sometimes with environment variables, which RegGetValue expands.
+    // Then App Paths, the value being the full path — often quoted, sometimes with
+    // environment variables, which RegGetValue expands. The machine-wide hive only: the
+    // per-user one is writable without elevation, and a launch from here is not.
     const QString key = QStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\")
                         + name + (hasExtension ? QString() : QStringLiteral(".exe"));
     const std::wstring wkey = key.toStdWString();
-    for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
-        DWORD size = 0;
-        if (RegGetValueW(root, wkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, nullptr, &size)
-                != ERROR_SUCCESS
-            || size == 0)
-            continue;
-        std::vector<wchar_t> value(size / sizeof(wchar_t) + 1);
-        if (RegGetValueW(root, wkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, value.data(), &size)
-            != ERROR_SUCCESS)
-            continue;
-        QString path = QString::fromWCharArray(value.data()).trimmed();
-        if (path.size() >= 2 && path.startsWith(QLatin1Char('"')) && path.endsWith(QLatin1Char('"')))
-            path = path.mid(1, path.size() - 2);
-        if (!path.isEmpty() && QFileInfo::exists(path))
-            return QDir::toNativeSeparators(path);
-    }
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, wkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, nullptr, &size)
+            != ERROR_SUCCESS
+        || size == 0)
+        return QString();
+    std::vector<wchar_t> value(size / sizeof(wchar_t) + 1);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, wkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, value.data(), &size)
+        != ERROR_SUCCESS)
+        return QString();
+    QString path = QString::fromWCharArray(value.data()).trimmed();
+    if (path.size() >= 2 && path.startsWith(QLatin1Char('"')) && path.endsWith(QLatin1Char('"')))
+        path = path.mid(1, path.size() - 2);
+    if (!path.isEmpty() && QFileInfo::exists(path))
+        return QDir::toNativeSeparators(path);
 #endif
     return QString();
 }
@@ -220,16 +244,16 @@ Result launch(const QString &program, const QString &arguments, const QString &w
 
 #ifdef Q_OS_WIN
     if (program.trimmed().isEmpty()) {
-        result.summary = tr("ti.err.noTarget");
+        result.summaryKey = QStringLiteral("ti.err.noTarget");
         return result;
     }
     if (!Registry::isElevated()) {
-        result.summary = tr("ti.err.notElevated");
+        result.summaryKey = QStringLiteral("ti.err.notElevated");
         return result;
     }
     const QString target = resolve(program);
     if (target.isEmpty()) {
-        result.summary = tr("ti.err.notFound");
+        result.summaryKey = QStringLiteral("ti.err.notFound");
         result.detail = QDir::toNativeSeparators(program);
         return result;
     }
@@ -240,7 +264,10 @@ Result launch(const QString &program, const QString &arguments, const QString &w
     QString error;
     const DWORD tiPid = startTrustedInstaller(&error);
     if (!tiPid) {
-        result.summary = tr("ti.err.service");
+        // A step that failed has its message; a service that simply never came up has
+        // nothing to quote, and gets the sentence for that instead.
+        result.summaryKey = error.isEmpty() ? QStringLiteral("ti.err.notRunning")
+                                            : QStringLiteral("ti.err.service");
         result.detail = error;
         return result;
     }
@@ -248,7 +275,7 @@ Result launch(const QString &program, const QString &arguments, const QString &w
     // Only the right to be named as a parent; nothing is read out of the process.
     HANDLE tiProcess = OpenProcess(PROCESS_CREATE_PROCESS, FALSE, tiPid);
     if (!tiProcess) {
-        result.summary = tr("ti.err.open");
+        result.summaryKey = QStringLiteral("ti.err.open");
         result.detail = win32Message(GetLastError());
         return result;
     }
@@ -270,7 +297,7 @@ Result launch(const QString &program, const QString &arguments, const QString &w
                           && UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
                                                        &tiProcess, sizeof(tiProcess), nullptr, nullptr);
     if (!prepared) {
-        result.summary = tr("ti.err.prepare");
+        result.summaryKey = QStringLiteral("ti.err.prepare");
         result.detail = win32Message(GetLastError());
         if (initialised)
             DeleteProcThreadAttributeList(attrList);
@@ -315,11 +342,11 @@ Result launch(const QString &program, const QString &arguments, const QString &w
     if (created) {
         result.ok = true;
         result.pid = info.dwProcessId;
-        result.summary = tr("ti.launched");
+        result.summaryKey = QStringLiteral("ti.launched");
         CloseHandle(info.hThread);
         CloseHandle(info.hProcess);
     } else {
-        result.summary = tr("ti.err.create");
+        result.summaryKey = QStringLiteral("ti.err.create");
         result.detail = win32Message(GetLastError());
     }
 
@@ -330,7 +357,7 @@ Result launch(const QString &program, const QString &arguments, const QString &w
     Q_UNUSED(program);
     Q_UNUSED(arguments);
     Q_UNUSED(workingDir);
-    result.summary = tr("ti.err.windowsOnly");
+    result.summaryKey = QStringLiteral("ti.err.windowsOnly");
 #endif
 
     return result;

@@ -32,6 +32,13 @@ struct Value
     bool exists = false;
     QString type;    ///< DWORD | QWORD | SZ | EXPAND_SZ | MULTI_SZ | BINARY | ""
     QString data;
+
+    /// The REG_* constant the value really has. `type` can only say BINARY about a
+    /// REG_NONE, a REG_LINK, a big-endian DWORD or a DWORD two bytes short, and a revert
+    /// that trusted that word wrote the same bytes back as REG_BINARY — the value came
+    /// back with its data intact and its type silently changed. This carries the real
+    /// one through the journal so write() can put it back unchanged. 0 when unknown.
+    quint32 nativeType = 0;
 };
 
 /// Reads a single value. A missing key or value comes back as `exists == false`,
@@ -40,8 +47,19 @@ Value read(Hive hive, const QString &path, const QString &name);
 
 /// Creates the key if needed and writes the value. Returns false and fills \a error
 /// on failure; ACCESS_DENIED is reported as a plain "needs administrator" message.
+///
+/// \a type must be one of the six names read() produces; anything else is refused
+/// rather than written as REG_SZ, and DWORD/QWORD data that is not a number, or binary
+/// data with a token that is not a byte, is refused too. The journal is a file any
+/// process of the same user can edit, and a write that guessed at what a bad line meant
+/// would have carried the guess into the registry as administrator.
+///
+/// \a nativeType is honoured only for BINARY: it is the REG_* constant read() reported,
+/// so bytes that were REG_NONE or a short REG_DWORD go back under that type instead of
+/// REG_BINARY. 0 means plain REG_BINARY.
 bool write(Hive hive, const QString &path, const QString &name,
-           const QString &type, const QString &data, QString *error = nullptr);
+           const QString &type, const QString &data, QString *error = nullptr,
+           quint32 nativeType = 0);
 
 /// Deletes a single value. Succeeds when the value is already absent.
 bool remove(Hive hive, const QString &path, const QString &name, QString *error = nullptr);
@@ -54,7 +72,9 @@ bool keyExists(Hive hive, const QString &path);
 /// Only ever called where the catalogue itself expressed a position as the key's absence
 /// — the `DELETE_KEY` sentinel above — because that is the only place the whole subtree
 /// is genuinely the thing being switched. Undoing a write never comes here; see
-/// removeEmptyKey().
+/// removeEmptyKey(). Refuses a path shallower than two components: the shallowest key
+/// the catalogue deletes is `HKCR\.bat\ShellNew`, and a typo that dropped a component
+/// from one of those would otherwise take `HKCR\.bat` — or `Software` — with it.
 bool removeKey(Hive hive, const QString &path, QString *error = nullptr);
 
 /// Deletes \a path only if it holds nothing at all: no values, no subkeys.

@@ -2,11 +2,43 @@
 
 #include "registry.h"
 
+#include <QFile>
+#include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSettings>
 
 namespace {
 
 const QString KeyLevel = QStringLiteral("app/migration");
+
+/// The `renamed` object of catalog.json — old id to current id — read once, on first use.
+///
+/// It is the same embedded resource Catalog::load() parses, opened again here rather than
+/// handed over by the Catalog, because the table is not part of the catalogue: it is the
+/// record of what the catalogue *used* to call things, and the readers that need it (a
+/// preset loader, the journal) should not have to care whether the Catalog singleton has
+/// been built yet. One extra parse of a JSON file, once per run, buys that independence.
+/// A target that is empty is dropped so a malformed pair maps to nothing rather than to
+/// an empty id — which every caller would then treat as "no id at all".
+const QHash<QString, QString> &renamedIds()
+{
+    static const QHash<QString, QString> table = [] {
+        QHash<QString, QString> out;
+        QFile f(QStringLiteral(":/data/catalog.json"));
+        if (!f.open(QIODevice::ReadOnly))
+            return out;
+        const QJsonObject renamed = QJsonDocument::fromJson(f.readAll()).object()
+                                        .value(QStringLiteral("renamed")).toObject();
+        for (auto it = renamed.constBegin(); it != renamed.constEnd(); ++it) {
+            const QString target = it.value().toString();
+            if (!target.isEmpty())
+                out.insert(it.key(), target);
+        }
+        return out;
+    }();
+    return table;
+}
 
 /// The context-menu rework of 0.9.3.
 ///
@@ -125,4 +157,12 @@ void Migration::runOnce()
 
     if (reached != done)
         store.setValue(KeyLevel, reached);
+}
+
+QString Migration::canonicalTweakId(const QString &id)
+{
+    // One hop, not a chain: tools/check-data.py refuses a `renamed` source that is
+    // still a live id and a target that is not one, so a target can never itself be a
+    // source and there is nothing further to follow.
+    return renamedIds().value(id, id);
 }

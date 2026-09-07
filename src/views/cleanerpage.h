@@ -37,6 +37,14 @@ public:
     int rowCount() const { return m_rowCount; }
     bool scanning() const;
 
+    /// A clean is deleting files right now. A scan is not "busy" in this sense: it
+    /// writes nothing, and a window closed over one loses nothing.
+    bool busy() const;
+
+    /// Stops the engine's work in flight — the window's close path, after the user has
+    /// agreed to cut a clean short.
+    void cancel();
+
     /// Bytes every measurable target would free right now, and its formatted spelling.
     qint64 reclaimableBytes() const;
     QString reclaimableText() const;

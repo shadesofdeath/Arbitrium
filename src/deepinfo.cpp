@@ -899,10 +899,11 @@ try {
 # Plenty of laptop firmware never implements the root\WMI battery classes at all — an MSI
 # answered nothing to them while sitting on a 73 Wh pack. powercfg's battery report reads
 # the same registers through the battery driver, so it is the second door. XML, to a
-# temp file, deleted afterwards; a desktop fails the call and leaves everything at -1.
+# temp file named after this process so two runs cannot read each other's, deleted
+# afterwards; a desktop fails the call and leaves everything at -1.
 if ($designCapacity -le 0) {
   try {
-    $report = Join-Path $env:TEMP 'arbitrium-battery.xml'
+    $report = Join-Path $env:TEMP "arbitrium-battery-$PID.xml"
     & (Join-Path $env:SystemRoot 'System32\powercfg.exe') /batteryreport /xml /output $report 2>$null | Out-Null
     if (Test-Path $report) {
       [xml]$doc = Get-Content $report

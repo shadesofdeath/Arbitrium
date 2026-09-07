@@ -38,7 +38,6 @@ TweakRow::TweakRow(const Tweak &tweak, AppState *state, QWidget *parent)
     , m_id(tweak.id)
     , m_name(tweak.displayName())
     , m_desc(tweak.displayDesc())
-    , m_risk(tweak.risk)
     , m_choice(tweak.isChoice || tweak.isRange)
     , m_applicable(tweak.editable())
     , m_requirement(tweak.blockReason())
@@ -55,12 +54,27 @@ TweakRow::TweakRow(const Tweak &tweak, AppState *state, QWidget *parent)
     // which is why "denser rows" only took effect on the next launch — the switch wrote
     // the setting, emitted the signal, and nothing was listening.
     const auto remeasure = [this] {
+        invalidateLayout();
         updateGeometry();
         positionToggle();
         update();
     };
     connect(Theme::notifier(), &Theme::Notifier::typefaceChanged, this, remeasure);
     connect(Theme::notifier(), &Theme::Notifier::compactChanged, this, remeasure);
+    // The badge word is translated inside measure(), and its colour is the palette's.
+    // The list is rebuilt on a language change anyway; this keeps the cache honest for
+    // the frame in between, and the palette swap has no rebuild to hide behind.
+    connect(Locale::notifier(), &Locale::Notifier::languageChanged, this, remeasure);
+    connect(Theme::notifier(), &Theme::Notifier::appearanceChanged, this,
+            [this] { invalidateLayout(); });
+
+    // The word each position earns, resolved once through Tweak::riskAt so the row does
+    // not repeat its rule. A switch gets the row's word twice over; a choice that prices
+    // its positions separately gets a word where a position has one.
+    m_risks.reserve(tweak.options.size());
+    for (int i = 0; i < tweak.options.size(); ++i)
+        m_risks.append(tweak.riskAt(i));
+    m_riskShown = currentRisk();
 
     // A tweak this build ignores is shown, not hidden — knowing it exists and does not
     // apply here is worth more than a shorter list — but it cannot be operated.
@@ -86,6 +100,11 @@ TweakRow::TweakRow(const Tweak &tweak, AppState *state, QWidget *parent)
 
         m_segments = new SegmentedControl(labels, this);
         m_segments->setCurrentIndex(state->selected(m_id));
+        // A position's own price is painted on its segment, so it is read before the
+        // segment is chosen. The row's own word is not: that one is on every position,
+        // and the badge already says it.
+        for (int i = 0; i < tweak.options.size(); ++i)
+            m_segments->setOptionRisk(i, tweak.options.at(i).risk);
         connect(m_segments, &SegmentedControl::currentIndexChanged, this, [this](int index) {
             m_state->setSelected(m_id, index);
         });
@@ -107,6 +126,17 @@ TweakRow::TweakRow(const Tweak &tweak, AppState *state, QWidget *parent)
             m_slider->setCurrentIndex(m_state->selected(m_id));
         else
             m_toggle->setChecked(m_state->selected(m_id) == 1);
+
+        // On a row that prices its positions separately the badge follows the position,
+        // and the word is in the cached layout. Only the text moves: the first line
+        // holds the badge's slot either way (see measure()), so the height stands and
+        // there is no geometry to update.
+        const QString risk = currentRisk();
+        if (risk != m_riskShown) {
+            m_riskShown = risk;
+            invalidateLayout();
+            update();
+        }
     });
 
     if (!tweak.tooltip.isEmpty())
@@ -154,6 +184,11 @@ QWidget *TweakRow::trailing() const
     return m_slider;
 }
 
+QString TweakRow::currentRisk() const
+{
+    return m_risks.value(m_state->selected(m_id));
+}
+
 TweakRow::TextLayout TweakRow::measure(int width) const
 {
     TextLayout t;
@@ -189,32 +224,63 @@ TweakRow::TextLayout TweakRow::measure(int width) const
     // whole badge — a dot or an icon would need a legend. The badge stays off a row this
     // build ignores: its line is the requirement, and greying a warning beside "requires
     // 24H2" would be two reasons competing for one line.
-    if (m_applicable && !m_risk.isEmpty()) {
-        const bool unsafe = m_risk == QLatin1String("unsafe");
-        const QString badge = Locale::tr(unsafe ? QStringLiteral("tweak.risk.unsafe")
-                                                : QStringLiteral("tweak.risk.cost"))
-                              + QStringLiteral(" · ");
-        const qreal badgeW = Css::textWidth(descFont, badge);
-        if (badgeW < t.width) {
-            t.badge = badge;
-            t.badgeWidth = badgeW;
-            t.badgeColor = unsafe ? Theme::Color::Danger() : Theme::Color::Warn();
+    //
+    // A choice can price its positions separately (Tweak::riskAt), and then the word
+    // comes and goes with the segment chosen. The first line leaves room for the widest
+    // word any position can earn whether or not one is drawn: wrapped at the full width
+    // while the row sat on a safe position, the description reflowed when the word
+    // appeared, and the row grew under the segment that had just been clicked. The
+    // price is a first line that ends a word early on those rows, which nobody reads
+    // as anything.
+    if (m_applicable) {
+        const auto badgeText = [](const QString &risk) {
+            return Locale::tr(risk == QLatin1String("unsafe") ? QStringLiteral("tweak.risk.unsafe")
+                                                              : QStringLiteral("tweak.risk.cost"))
+                   + QStringLiteral(" · ");
+        };
+        // The same word recurs — a switch carries it twice, a range once per stop —
+        // and is measured once per run of it.
+        QString measured;
+        for (const QString &risk : m_risks) {
+            if (risk.isEmpty() || risk == measured)
+                continue;
+            measured = risk;
+            t.badgeSlot = qMax(t.badgeSlot, Css::textWidth(descFont, badgeText(risk)));
+        }
+        // A word wider than the column is no badge at all, as before.
+        if (t.badgeSlot >= t.width)
+            t.badgeSlot = 0.0;
+        const QString current = currentRisk();
+        if (t.badgeSlot > 0.0 && !current.isEmpty()) {
+            t.badge = badgeText(current);
+            t.badgeWidth = Css::textWidth(descFont, t.badge);
+            t.badgeColor = current == QLatin1String("unsafe") ? Theme::Color::Danger()
+                                                              : Theme::Color::Warn();
         }
     }
 
     // The reason replaces the description rather than crowding in beside it: a row that
     // does nothing here has nothing to explain about what it would do.
     t.descLines = Css::wrapLines(descFont, m_applicable ? m_desc : m_requirement, t.width,
-                                 t.width - t.badgeWidth);
+                                 t.width - t.badgeSlot);
 
     t.blockHeight = t.nameLines.size() * Css::rowNameLine() + TextGap
                     + t.descLines.size() * Css::rowDescLine();
     return t;
 }
 
+const TweakRow::TextLayout &TweakRow::layout(int width) const
+{
+    if (m_layoutWidth != width) {
+        m_layout = measure(width);
+        m_layoutWidth = width;
+    }
+    return m_layout;
+}
+
 int TweakRow::heightForWidth(int width) const
 {
-    const TextLayout t = measure(width);
+    const TextLayout &t = layout(width);
     const qreal text = frameHeight() + t.blockHeight;
     if (!trailing())
         return qRound(text);
@@ -243,7 +309,7 @@ void TweakRow::resizeEvent(QResizeEvent *e)
 void TweakRow::positionToggle()
 {
     if (QWidget *control = trailing()) {
-        const TextLayout t = measure(width());
+        const TextLayout &t = layout(width());
         if (m_segments)
             m_segments->setAvailableWidth(t.controlAvail);
         if (t.stacked) {
@@ -270,7 +336,7 @@ void TweakRow::paintEvent(QPaintEvent *)
     QPainter p(this);
     p.setRenderHint(QPainter::TextAntialiasing, true);
 
-    const TextLayout t = measure(width());
+    const TextLayout &t = layout(width());
     if (t.width <= 0)
         return;
 

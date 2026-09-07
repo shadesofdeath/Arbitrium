@@ -164,8 +164,21 @@ struct Facts
     bool elevated = false;
 };
 
-/// Collects everything that is available synchronously. Cheap enough for startup.
-Facts collect();
+/// Whether collect() goes back to the machine or answers from what it already read.
+enum class Refresh { No, Yes };
+
+/// Everything that is available synchronously, as finished sentences in the current
+/// language.
+///
+/// The machine is read once, on the first call, and the raw readings — numbers, flags,
+/// dates, the strings Windows wrote — are kept for the life of the process; every later
+/// call only formats and translates them again. That is what a language switch needs and
+/// all it needs, and the reads are not all cheap: the two Policies trees to depth three,
+/// every Uninstall entry, tbs.dll, NetUserGetInfo, and QStorageInfo::mountedVolumes(),
+/// which on a machine with a stale mapped drive waits out the SMB timeout. Refresh::Yes
+/// is for a caller that actually wants the machine read again. Not thread-safe: the
+/// cache is process-wide and this is called from the GUI thread only.
+Facts collect(Refresh refresh = Refresh::No);
 
 /// The title bar's line, with the elevation word in the language that is in use right now.
 /// Facts are probed once at startup and the language can change afterwards, so this is

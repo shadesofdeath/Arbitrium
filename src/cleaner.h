@@ -12,7 +12,8 @@
 // Windows.old thirty gigabytes; walking either on the GUI thread would freeze the window
 // for as long as it took, and this application already had one launch that looked hung.
 // The worker touches the filesystem and nothing else — every result reaches the page as a
-// queued signal carrying plain values — so nothing here shares state across threads.
+// queued signal carrying plain values — so nothing here shares state across threads
+// except the one stop flag, which is atomic.
 //
 // What is not here, on purpose: the thumbnail cache, which Explorer holds open (the icon
 // cache action restarts the shell for that); the hibernation file, which is a tweak; and
@@ -25,6 +26,8 @@
 #include <QStringList>
 #include <QVector>
 
+#include <atomic>
+
 class QThread;
 
 namespace Cleaner {
@@ -34,7 +37,7 @@ enum class Kind
     Files,                  ///< paths under `patterns`, deleted through the filesystem
     RecycleBin,             ///< SHQueryRecycleBin / SHEmptyRecycleBin
     DeliveryOptimization,   ///< measured as files, emptied through the DO cmdlet
-    ShadowCopies,           ///< every restore point but the newest, through CIM
+    ShadowCopies,           ///< every restore point but each volume's newest, through CIM
     ComponentStore          ///< DISM's StartComponentCleanup; cannot be measured cheaply
 };
 
@@ -51,8 +54,10 @@ struct Target
     /// folder itself goes. Segments may carry wildcards ("User Data\*\Cache").
     QStringList patterns;
 
-    /// Files modified within this many days are left alone — an installer's half-written
-    /// temp file is not rubbish yet. 0 takes everything.
+    /// Files touched within this many days are left alone — an installer's half-written
+    /// temp file is not rubbish yet. "Touched" is the newest of the modification, creation
+    /// and metadata-change times: a file copied in yesterday keeps its old modification
+    /// time, and by that clock alone it would be rubbish already. 0 takes everything.
     int keepDays = 0;
 
     bool defaultOn = true;          ///< checked when the page opens
@@ -81,12 +86,20 @@ public:
     void scan();
     void clean(const QStringList &ids);
 
+    /// The stop flag the walkers and the child-process wait poll. Set from any thread;
+    /// cleared by the engine before it hands out the next job.
+    void requestStop() { m_stop.store(true, std::memory_order_relaxed); }
+    void clearStop() { m_stop.store(false, std::memory_order_relaxed); }
+
 Q_SIGNALS:
     /// \a bytes is -1 for a target that cannot be measured.
     void measured(const QString &id, qint64 bytes, qint64 files);
     void scanFinished();
     void cleaned(const QString &id, qint64 freed, qint64 skipped, const QString &error);
     void cleanFinished(qint64 freed);
+
+private:
+    std::atomic<bool> m_stop{false};
 };
 
 /// The GUI-side handle: owns the thread, forwards the worker's signals, and knows whether
@@ -107,6 +120,13 @@ public:
     void scan();
     /// Cleans the targets named by \a ids, in page order. Does nothing while busy.
     void clean(const QStringList &ids);
+
+    /// Asks the running job to stop. Cooperative: the walkers check the flag between
+    /// entries and the process wait checks it every quarter second, killing the child
+    /// (PowerShell, DISM, takeown) on the thread that owns it. busy() stays true until
+    /// the worker has actually unwound and its finished signal has landed, so a scan()
+    /// called in between is refused rather than queued behind a job that is dying.
+    void cancel();
 
 Q_SIGNALS:
     void measured(const QString &id, qint64 bytes, qint64 files);

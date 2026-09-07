@@ -2,8 +2,10 @@
 #include "fluentbutton.h"
 #include "../css.h"
 #include "../i18n.h"
+#include "../icons.h"
 #include "../theme.h"
 
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QtMath>
@@ -23,10 +25,130 @@ constexpr qreal SegPadX = 12.0;
 constexpr qreal SegRadius = 3.0;
 constexpr qreal SegCountGap = 6.0;
 constexpr qreal OuterRadius = 5.0;
+constexpr qreal SortGap = 8.0;   // filter → sort toggle
 
 const QString SlidersPath = QStringLiteral(
     "M20 7h-9M14 17H5M17 14a3 3 0 1 0 0 6a3 3 0 1 0 0-6M7 4a3 3 0 1 0 0 6a3 3 0 1 0 0-6");
+
+/// Space, Return and Enter are the keys that press a button.
+bool isActivateKey(const QKeyEvent *e)
+{
+    return e->key() == Qt::Key_Space || e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter;
+}
 } // namespace
+
+// ----------------------------------------------------------- sort toggle ---
+
+FluentSortToggle::FluentSortToggle(QWidget *parent)
+    : QWidget(parent)
+{
+    setCursor(Qt::PointingHandCursor);
+    setAttribute(Qt::WA_Hover, true);
+    // Tab, not click: the focus ring is for the keyboard user.
+    setFocusPolicy(Qt::TabFocus);
+    setFixedSize(sizeHint());
+    const auto retranslate = [this] {
+        setToolTip(Locale::tr(QStringLiteral("content.sort")));
+        setAccessibleName(Locale::tr(QStringLiteral("content.sort")));
+    };
+    retranslate();
+    connect(Locale::notifier(), &Locale::Notifier::languageChanged, this, retranslate);
+    connect(Theme::notifier(), &Theme::Notifier::appearanceChanged, this, qOverload<>(&QWidget::update));
+}
+
+QSize FluentSortToggle::sizeHint() const
+{
+    // A square the height of the filter beside it, so the two read as one row.
+    const int side = qRound(2 + 2 * SegPad + SegH);
+    return {side, side};
+}
+
+void FluentSortToggle::setActive(bool on)
+{
+    if (m_active == on)
+        return;
+    m_active = on;
+    update();
+}
+
+void FluentSortToggle::flip()
+{
+    m_active = !m_active;
+    update();
+    Q_EMIT toggled(m_active);
+}
+
+void FluentSortToggle::enterEvent(QEnterEvent *e)
+{
+    m_hovered = true;
+    update();
+    QWidget::enterEvent(e);
+}
+
+void FluentSortToggle::leaveEvent(QEvent *e)
+{
+    m_hovered = false;
+    m_pressed = false;
+    update();
+    QWidget::leaveEvent(e);
+}
+
+void FluentSortToggle::mousePressEvent(QMouseEvent *e)
+{
+    if (e->button() == Qt::LeftButton) {
+        m_pressed = true;
+        e->accept();
+        return;
+    }
+    QWidget::mousePressEvent(e);
+}
+
+void FluentSortToggle::mouseReleaseEvent(QMouseEvent *e)
+{
+    const bool wasPressed = m_pressed;
+    m_pressed = false;
+    if (e->button() == Qt::LeftButton) {
+        e->accept();
+        if (wasPressed && rect().contains(e->pos()))
+            flip();
+        return;
+    }
+    QWidget::mouseReleaseEvent(e);
+}
+
+void FluentSortToggle::keyPressEvent(QKeyEvent *e)
+{
+    if (isActivateKey(e)) {
+        e->accept();
+        flip();
+        return;
+    }
+    QWidget::keyPressEvent(e);
+}
+
+void FluentSortToggle::paintEvent(QPaintEvent *)
+{
+    const Theme::Fluent::Tokens &t = Theme::Fluent::tokens();
+
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    // Framed like the filter's outer box; the accent wash and border say "on" the way
+    // the selected pane row does, and the focus ring takes the border's place.
+    QColor border = m_active ? t.accent : t.controlBorder;
+    if (hasFocus())
+        border = t.accentText;
+    p.setPen(QPen(border, 1.0));
+    p.setBrush(m_active ? t.accentSoft : m_hovered ? t.controlHover : t.controlBg);
+    p.drawRoundedRect(QRectF(0.5, 0.5, width() - 1.0, height() - 1.0), OuterRadius, OuterRadius);
+
+    const QColor ink = m_active ? t.accentText : m_hovered ? t.text : t.textSec;
+    const QPixmap glyph = Icons::sort(ink, devicePixelRatioF());
+    const QSizeF gs = glyph.deviceIndependentSize();
+    p.drawPixmap(QPointF(std::round((width() - gs.width()) / 2.0),
+                         std::round((height() - gs.height()) / 2.0)),
+                 glyph);
+}
 
 // ------------------------------------------------------------- segmented ---
 
@@ -37,9 +159,34 @@ FluentSegmented::FluentSegmented(const QStringList &labels, QWidget *parent)
 {
     setMouseTracking(true);
     setCursor(Qt::PointingHandCursor);
+    // Tab, not click: the focus ring is for the keyboard user.
+    setFocusPolicy(Qt::TabFocus);
     refreshGeometry();
     connect(Theme::notifier(), &Theme::Notifier::appearanceChanged, this, qOverload<>(&QWidget::update));
     connect(Theme::notifier(), &Theme::Notifier::typefaceChanged, this, &FluentSegmented::refreshGeometry);
+}
+
+void FluentSegmented::keyPressEvent(QKeyEvent *e)
+{
+    // Left and Right step the selection, wrapping at neither end.
+    int step = 0;
+    if (e->key() == Qt::Key_Right)
+        step = 1;
+    else if (e->key() == Qt::Key_Left)
+        step = -1;
+    if (step != 0) {
+        if (layoutDirection() == Qt::RightToLeft)
+            step = -step;
+        e->accept();
+        const int next = m_current + step;
+        if (next >= 0 && next < m_labels.size()) {
+            m_current = next;
+            update();
+            Q_EMIT currentIndexChanged(m_current);
+        }
+        return;
+    }
+    QWidget::keyPressEvent(e);
 }
 
 qreal FluentSegmented::segmentWidth(int index) const
@@ -153,7 +300,8 @@ void FluentSegmented::paintEvent(QPaintEvent *)
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setRenderHint(QPainter::TextAntialiasing, true);
 
-    p.setPen(QPen(t.controlBorder, 1.0));
+    // The frame doubles as the focus ring, in the colour FluentToggle's focused border takes.
+    p.setPen(QPen(hasFocus() ? t.accentText : t.controlBorder, 1.0));
     p.setBrush(t.controlBg);
     p.drawRoundedRect(QRectF(0.5, 0.5, width() - 1.0, height() - 1.0), OuterRadius, OuterRadius);
 
@@ -205,6 +353,9 @@ FluentHeader::FluentHeader(QWidget *parent)
                                     Locale::tr(QStringLiteral("segment.active"))},
                                    this);
     connect(m_filter, &FluentSegmented::currentIndexChanged, this, &FluentHeader::filterChanged);
+
+    m_sort = new FluentSortToggle(this);
+    connect(m_sort, &FluentSortToggle::toggled, this, &FluentHeader::sortToggled);
 
     connect(Locale::notifier(), &Locale::Notifier::languageChanged, this, [this] {
         m_profile->setText(Locale::tr(QStringLiteral("fluent.profile"))
@@ -267,6 +418,7 @@ void FluentHeader::setControlsVisible(bool visible)
     m_controlsVisible = visible;
     m_profile->setVisible(visible);
     m_filter->setVisible(visible);
+    m_sort->setVisible(visible);
     relayout();
 }
 
@@ -278,7 +430,12 @@ void FluentHeader::setFilterCounts(int all, int changed, int enabled)
 
 void FluentHeader::setFilterIndex(int index)
 {
-    m_filter->setCurrentIndex(index);
+    m_filter->setCurrentIndex(index);   // does not emit
+}
+
+void FluentHeader::setSortActive(bool alphabetical)
+{
+    m_sort->setActive(alphabetical);    // does not emit
 }
 
 void FluentHeader::resizeEvent(QResizeEvent *e)
@@ -297,6 +454,7 @@ void FluentHeader::relayout()
     m_profile->move(qRound(width() - PadX - m_profile->width()),
                     qRound(blockBottom - m_profile->height()));
     m_filter->move(qRound(PadX), qRound(blockBottom + BlockGap));
+    m_sort->move(qRound(PadX + m_filter->width() + SortGap), qRound(blockBottom + BlockGap));
     update();
 }
 

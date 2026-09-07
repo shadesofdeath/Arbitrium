@@ -1,5 +1,6 @@
 #include "actionengine.h"
 #include "console.h"
+#include "scratch.h"
 #include "winpaths.h"
 #include "i18n.h"
 
@@ -18,7 +19,6 @@ ActionEngine::ActionEngine(QObject *parent)
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(dir);
     m_logPath = dir + QStringLiteral("/actions.log");
-    m_scriptPath = dir + QStringLiteral("/action.ps1");
 }
 
 void ActionEngine::run(const Action &action)
@@ -37,17 +37,17 @@ void ActionEngine::run(const Action &action)
         return;
     }
 
-    // A BOM, because the scripts carry Turkish text and PowerShell 5 reads a file without
-    // one as the system codepage.
-    QFile script(m_scriptPath);
-    if (!script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    // Through Scratch rather than a fixed action.ps1 in %APPDATA%: that file was
+    // writable by any process of the same user, and the elevated PowerShell below runs
+    // whatever it holds. Scratch puts a freshly named file in an administrators-only
+    // directory, adds the BOM PowerShell 5 needs for the Turkish text, and — unlike the
+    // unchecked writes that used to sit here — reports a write that did not complete.
+    QString error;
+    m_scriptPath = Scratch::writeScript(QStringLiteral("action"), action.script(), &error);
+    if (m_scriptPath.isEmpty()) {
         Q_EMIT finished(action.id, false, Locale::tr(QStringLiteral("err.scriptWrite")));
         return;
     }
-    script.write("\xEF\xBB\xBF");
-    script.write(action.script().toUtf8());
-    script.write("\n");
-    script.close();
 
     m_runningId = action.id;
     m_runningName = action.name;
@@ -62,9 +62,22 @@ void ActionEngine::run(const Action &action)
 
     connect(m_process, &QProcess::finished, this,
             [this](int exitCode, QProcess::ExitStatus) { onFinished(exitCode); });
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
-        if (m_process)
+
+    // Only the two errors that mean the run is over end it here: a process that never
+    // started, and one that died, for which finished() may or may not still follow (it
+    // does after a crash, and onFinished() ignores the second call). A read error or an
+    // "unknown" one arrives while the process is still going, and treating those as the
+    // end used to declare an action finished — and re-enable its row — with DISM still
+    // running behind it.
+    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError kind) {
+        if (!m_process)
+            return;
+        if (kind == QProcess::FailedToStart || kind == QProcess::Crashed) {
             onFinished(-1);
+            return;
+        }
+        qWarning("action %s: process error %d while running; waiting for it to finish",
+                 qUtf8Printable(m_runningId), int(kind));
     });
 
     // Announced before the launch, not after it. QProcess::start() reports a failure to
@@ -97,6 +110,11 @@ void ActionEngine::onFinished(int exitCode)
             out << output << '\n';
         out << "---\n";
     }
+
+    // The script has done its job; the confirmation dialog showed the text, and the log
+    // above has the outcome, so nothing is lost with it.
+    Scratch::discard(m_scriptPath);
+    m_scriptPath.clear();
 
     const QString id = m_runningId;
     m_runningId.clear();

@@ -135,6 +135,12 @@ enum class Persist { Yes, No };
 
 void setAppearance(Appearance a, Persist persist = Persist::Yes);
 
+/// The scheme stored under \a name — "dark", "light", "midnight", … — the same spelling
+/// QSettings and a preset file hold it in. Returns false, and leaves \a out alone, for a
+/// name that is not one of the twelve, which is how a `--theme lite` gets told rather than
+/// quietly given the default.
+bool parseScheme(const QString &name, Appearance *out);
+
 // ------------------------------------------------------------------ shell ---
 //
 // Which chrome the window wears. Classic is the sidebar-and-status-bar shell every page
@@ -357,10 +363,12 @@ qreal fontScale();
 void  setFontScale(qreal scale, Persist persist = Persist::Yes);
 
 /// The interface-scale steps the settings page offers, small to large. Kept next to the
-/// setter so the row and the clamp above cannot drift apart.
-struct FontScaleStep { const char *label; qreal value; };
+/// setter so the row and the clamp above cannot drift apart. The row names each step
+/// itself, through the translation table ("settings.fontsize.*"); a label used to sit
+/// here as well, in Turkish only, and nothing read it.
+struct FontScaleStep { qreal value; };
 inline const FontScaleStep FontScaleSteps[] = {
-    {"Küçük", 0.9}, {"Normal", 1.0}, {"Büyük", 1.15}, {"Çok büyük", 1.3},
+    {0.9}, {1.0}, {1.15}, {1.3},
 };
 
 /// A font whose *pixel* size is exactly \a px, even when \a px is fractional.

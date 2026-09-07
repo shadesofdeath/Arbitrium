@@ -31,6 +31,7 @@
 #include "views/tweakpage.h"
 #include "widgets/smoothscrollarea.h"
 
+#include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QFileInfo>
@@ -40,6 +41,13 @@
 #include <QTimer>
 #include <QStackedWidget>
 #include <QUrl>
+
+namespace {
+// The quiet the search box waits for before the list follows it. AppsPage waits 300,
+// WinUtil's own number; the catalogue's ~700 rows wrap two strings each, so a little
+// less here keeps the list feeling attached to the typing.
+constexpr int SearchDebounceMs = 250;
+} // namespace
 
 namespace {
 
@@ -148,14 +156,6 @@ MainWindow::MainWindow(QWidget *parent)
             [this](DeepInfo::Probe::Stage) { m_overview->setDeepFacts(m_deepProbe->facts()); });
     m_deepProbe->start();
 
-    // Whatever a previous self-update left in the folder. It normally fails on the first
-    // try and that is expected rather than a fault: the process being replaced is still
-    // exiting, and Windows will not delete the file it is running from. The second attempt
-    // a few seconds later is the one that lands. Both are two QFile::exists() calls when
-    // there is nothing to do, so the ordinary launch pays nothing for them.
-    if (!Updater::sweepPreviousInstall())
-        QTimer::singleShot(6000, this, [] { Updater::sweepPreviousInstall(); });
-
     // The Settings switch for this was stored and never consulted: Updater::check() had
     // exactly one caller, the manual button on the settings page. A little after the
     // window is up, so the first paint is not waiting on a network round trip.
@@ -235,6 +235,11 @@ void MainWindow::buildUi()
     m_applyOverlay = new ApplyOverlay(m_state, card());
     m_applyOverlay->hide();
 
+    m_searchDebounce = new QTimer(this);
+    m_searchDebounce->setSingleShot(true);
+    m_searchDebounce->setInterval(SearchDebounceMs);
+    connect(m_searchDebounce, &QTimer::timeout, this, &MainWindow::applyQuery);
+
     buildChrome();
 }
 
@@ -258,7 +263,10 @@ void MainWindow::buildChrome()
     wireChrome();
 
     // The overlay is a hand-placed child of the card; the chrome's widgets were created
-    // after it and would otherwise sit on top.
+    // after it and would otherwise sit on top. Its mask is cut around the title bar,
+    // which has no geometry until the new layout has run — so the layout runs now.
+    if (QLayout *layout = card()->layout())
+        layout->activate();
     m_applyOverlay->raise();
     syncOverlayGeometry();
 
@@ -406,16 +414,36 @@ void MainWindow::wire()
                 // on top of it, and with the release copied out rather than read back
                 // later, so a second check cannot change the answer under the dialog.
                 const Updater::Release release = m_updater->latest();
-                QTimer::singleShot(0, this, [this, release] {
+                const auto offer = [this, release] {
                     UpdateDialog::offer(m_updater, release, this);
                     m_offering = false;
-                });
+                };
+                // Not over the apply overlay. While it is up a write is running, or its
+                // result card is offering the Explorer restart — and that restart pumps
+                // the event loop while the desktop is gone, which is when a queued offer
+                // used to open a modal dialog over bare wallpaper. It waits for the
+                // overlay to go instead; m_offering stays set so no second one queues.
+                if (m_applyOverlay->isVisible()) {
+                    m_deferredOffer = offer;
+                    return;
+                }
+                QTimer::singleShot(0, this, offer);
             });
+    connect(m_applyOverlay, &ApplyOverlay::visibilityChanged, this, [this](bool visible) {
+        if (visible || !m_deferredOffer)
+            return;
+        const std::function<void()> offer = std::move(m_deferredOffer);
+        m_deferredOffer = nullptr;
+        QTimer::singleShot(0, this, offer);
+    });
 
     connect(m_settings, &SettingsPage::presetApplied, this,
             [this](const QString &name, int changed, int unknown) {
+                // One multi-argument arg(): chained, a preset named "100%2off" had the
+                // count spliced into its own name — the same fault refreshView() fixed
+                // for the search subtitle.
                 QString text = Locale::tr(QStringLiteral("mw.preset.loaded"))
-                                   .arg(name).arg(changed);
+                                   .arg(name, QString::number(changed));
                 if (unknown > 0)
                     text += Locale::tr(QStringLiteral("mw.preset.unknownSkipped")).arg(unknown);
                 showNotice(text);
@@ -530,7 +558,7 @@ QVector<Section> MainWindow::visibleSections() const
         }
     }
 
-    if (m_alphabetical) {
+    if (m_state->alphabetical()) {
         for (Section &s : result)
             // By what the row actually says, not by the Turkish in catalog.json: sorting
             // an English interface by its Turkish names puts the list in an order with no
@@ -794,9 +822,13 @@ void MainWindow::showSearch(const QString &text)
 
 void MainWindow::onCategoryActivated(const QString &id)
 {
-    // Picking a category is an explicit "show me this", so it leaves the search behind.
-    if (m_state->searching())
+    // Picking a category is an explicit "show me this", so it leaves the search behind
+    // — a search still waiting out its debounce included, or it would land on top of
+    // the category a moment later.
+    if (m_state->searching() || m_searchDebounce->isActive()) {
+        m_searchDebounce->stop();
         m_chrome->clearSearch();
+    }
 
     m_state->setSelectedCategory(id);
     m_chrome->setSelected(id);
@@ -807,7 +839,24 @@ void MainWindow::onCategoryActivated(const QString &id)
 
 void MainWindow::onQueryChanged(const QString &query)
 {
-    m_state->setQuery(query);
+    if (query == m_state->query() && !m_searchDebounce->isActive())
+        return;
+    m_queuedQuery = query;
+    // Clearing the box — Escape, or picking a category — shows the page at once; only
+    // typing waits, since the next keystroke is usually a quarter of a second away.
+    if (query.trimmed().isEmpty()) {
+        m_searchDebounce->stop();
+        applyQuery();
+        return;
+    }
+    m_searchDebounce->start();
+}
+
+void MainWindow::applyQuery()
+{
+    if (m_queuedQuery == m_state->query())
+        return;
+    m_state->setQuery(m_queuedQuery);
     m_tweakScroll->scrollToTop();
     refreshView();
 }
@@ -821,15 +870,29 @@ void MainWindow::onFilterChanged(int index)
 
 void MainWindow::onSortToggled(bool alphabetical)
 {
-    m_alphabetical = alphabetical;
+    // The state keeps the flag — both shells show it, and a shell switch must not lose
+    // it — and tells the chrome, which is how the other shell's control is right when
+    // it is built.
+    m_state->setAlphabetical(alphabetical);
     refreshView();
 }
 
 void MainWindow::syncOverlayGeometry()
 {
     // Null for the whole first half of the constructor, and a resize can arrive there.
-    if (m_applyOverlay)
-        m_applyOverlay->setGeometry(overlayRect());
+    if (!m_applyOverlay)
+        return;
+    const QRect inner = overlayRect();
+    m_applyOverlay->setGeometry(inner);
+    // The scrim covers everything but the title bar — in the Fluent shell that includes
+    // the search box and the rail, which share the title bar's band on the left and were
+    // left live under a scrim that started below it: typing there rebuilt the list while
+    // the writes were still being drained. A mask, so the bar stays clickable through
+    // the overlay that now lies over its row.
+    if (m_chrome)
+        m_applyOverlay->setMask(m_chrome->overlayRegion(inner).translated(-inner.topLeft()));
+    else
+        m_applyOverlay->clearMask();
 }
 
 void MainWindow::resizeEvent(QResizeEvent *e)
@@ -841,17 +904,75 @@ void MainWindow::resizeEvent(QResizeEvent *e)
 void MainWindow::changeEvent(QEvent *e)
 {
     FramelessWindow::changeEvent(e);
-    if (e->type() == QEvent::WindowStateChange)
-        syncOverlayGeometry();
+    if (e->type() != QEvent::WindowStateChange)
+        return;
+    syncOverlayGeometry();
+
+    // The monitor samples once a second for the overview's charts and the pane's status
+    // card, neither of which can be seen from the taskbar. Stopped while minimised and
+    // primed again on the way back, so the first sample after a restore is not a rate
+    // over the whole time away.
+    if (!m_monitor)
+        return;
+    const bool wasMinimized = static_cast<QWindowStateChangeEvent *>(e)->oldState() & Qt::WindowMinimized;
+    if (isMinimized())
+        m_monitor->stop();
+    else if (wasMinimized)
+        m_monitor->start();
+}
+
+bool MainWindow::anyPageBusy() const
+{
+    return m_applyOverlay->running() || m_apps->busy() || m_features->busy() || m_debloat->busy()
+           || m_cleaner->busy() || m_actions->busy();
+}
+
+void MainWindow::closeEvent(QCloseEvent *e)
+{
+    // A second close request while the question is up — Alt+F4 pressed twice — must
+    // not stack a second question; it waits for the first answer.
+    if (m_closing) {
+        e->ignore();
+        return;
+    }
+    if (anyPageBusy()) {
+        m_closing = true;
+        const bool go = Dialog::confirm(this,
+                                        Locale::tr(QStringLiteral("mw.close.title")),
+                                        Locale::tr(QStringLiteral("mw.close.body")),
+                                        Locale::tr(QStringLiteral("apply.close")),
+                                        Locale::tr(QStringLiteral("mw.confirm.cancel")));
+        m_closing = false;
+        if (!go) {
+            e->ignore();
+            return;
+        }
+        // The cleaner's worker thread is the one thing here that keeps deleting after
+        // the window is gone unless told to stop; the process-backed runs end with the
+        // process. An apply's remaining writes are simply not made.
+        m_cleaner->cancel();
+    }
+    FramelessWindow::closeEvent(e);
+}
+
+QRect MainWindow::maximizeButtonRect() const
+{
+    return m_chrome ? m_chrome->maximizeButtonRect() : QRect();
+}
+
+void MainWindow::setMaximizeButtonHovered(bool hovered)
+{
+    if (m_chrome)
+        m_chrome->setMaximizeHovered(hovered);
 }
 
 QRect MainWindow::overlayRect() const
 {
-    // Everything below the title bar, sidebar included: while a write is running the
-    // user should not be able to navigate away from it. The title bar stays reachable
-    // so the window can still be moved or minimised.
-    const QRect inner = card()->rect().adjusted(1, 1, -1, -1);
-    return inner.adjusted(0, m_chrome ? m_chrome->titleBarHeight() : 0, 0, 0);
+    // The whole card inside its border: while a write is running the user should not be
+    // able to navigate away from it, search included. The title bar is cut back out of
+    // the overlay's mask (syncOverlayGeometry) so the window can still be moved or
+    // minimised.
+    return card()->rect().adjusted(1, 1, -1, -1);
 }
 
 void MainWindow::onApply()
@@ -874,7 +995,7 @@ void MainWindow::onApply()
     }
 
     // The overlay drives the writes itself, one per tick, and reports back when done.
-    m_applyOverlay->setGeometry(overlayRect());
+    syncOverlayGeometry();
     m_applyOverlay->run();
 }
 

@@ -51,6 +51,9 @@ protected:
     void leaveEvent(QEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
+    /// Space and Return open the row; Up and Down move to the rows beside it. The row
+    /// takes Tab focus for that.
+    void keyPressEvent(QKeyEvent *) override;
 
 private:
     QString m_id;

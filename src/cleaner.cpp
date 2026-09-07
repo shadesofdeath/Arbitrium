@@ -1,15 +1,16 @@
 #include "cleaner.h"
 #include "console.h"
+#include "scratch.h"
 #include "winpaths.h"
 
 #include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
-#include <QStandardPaths>
+#include <QSet>
 #include <QThread>
 
 #include <algorithm>
@@ -152,16 +153,67 @@ QString groupKey(Group group)
 
 namespace {
 
+/// The worker's own stop flag, reachable from the free functions below without threading
+/// it through every signature. Set by Worker::scan()/clean() on entry; only ever read on
+/// the worker thread, which is the one thread that runs any of this.
+thread_local const std::atomic<bool> *t_stop = nullptr;
+
 bool interrupted()
 {
+    if (t_stop && t_stop->load(std::memory_order_relaxed))
+        return true;
     return QThread::currentThread()->isInterruptionRequested();
+}
+
+/// Whether the directory an environment variable names is one this cleaner is prepared
+/// to work under. TEMP, LocalAppData and AppData are what the user targets hang off, and
+/// each is a variable any process in the session can set to anything: a TEMP of "C:\" or
+/// of the profile folder is not rubbish, whatever the variable says. Refused outright:
+/// a drive root, the profile folder, the Windows folder, and anything those two sit
+/// under (C:\Users). A pattern under a refused root is skipped, with the reason in the
+/// log — once per variable, because every pattern in the list would otherwise repeat it.
+bool acceptableRoot(const QString &variable, const QString &value)
+{
+    const QString clean = QDir::cleanPath(QDir::fromNativeSeparators(value));
+    const QStringList segments = clean.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    // Equal to, or an ancestor of: a TEMP that points at C:\Users is as bad as one that
+    // points at the profile itself, since the walk goes down from wherever it starts.
+    // A plain C:\Temp, which people do set, is two segments and perfectly fine — the
+    // danger is never depth by itself, it is what sits underneath.
+    const auto covers = [&clean](const QString &other) {
+        if (other.isEmpty())
+            return false;
+        const QString target = QDir::cleanPath(QDir::fromNativeSeparators(other));
+        return target.compare(clean, Qt::CaseInsensitive) == 0
+               || target.startsWith(clean + QLatin1Char('/'), Qt::CaseInsensitive);
+    };
+
+    const char *reason = nullptr;
+    if (segments.size() <= 1)
+        reason = "a drive root";
+    else if (covers(qEnvironmentVariable("USERPROFILE")))
+        reason = "the profile folder or one above it";
+    else if (covers(WinPaths::windows()))
+        reason = "the Windows folder or one above it";
+    if (!reason)
+        return true;
+
+    // Worker thread only, like everything in this namespace.
+    static QSet<QString> reported;
+    if (!reported.contains(variable.toUpper())) {
+        reported.insert(variable.toUpper());
+        qWarning("cleaner: %%%s%% is %s (%s); the patterns under it are skipped",
+                 qUtf8Printable(variable), reason, qUtf8Printable(value));
+    }
+    return false;
 }
 
 /// %VAR% references resolved. SystemRoot and SystemDrive come from the API, like every
 /// other Windows directory in this application; the per-user ones can only come from the
 /// environment, which is this user's own — the elevated token does not change who that is.
-/// An empty string means a variable the machine does not define, and the pattern is
-/// skipped rather than turned into a relative path somewhere unexpected.
+/// An empty string means a variable the machine does not define, or one that names a
+/// place acceptableRoot() refuses, and the pattern is skipped rather than turned into a
+/// relative path somewhere unexpected.
 QString expandVars(const QString &pattern)
 {
     QString s = pattern;
@@ -171,8 +223,9 @@ QString expandVars(const QString &pattern)
     static const QRegularExpression var(QStringLiteral("%([A-Za-z0-9_()]+)%"));
     QRegularExpressionMatch m;
     while ((m = var.match(s)).hasMatch()) {
-        const QString value = qEnvironmentVariable(m.captured(1).toLatin1().constData());
-        if (value.isEmpty())
+        const QString name = m.captured(1);
+        const QString value = qEnvironmentVariable(name.toLatin1().constData());
+        if (value.isEmpty() || !acceptableRoot(name, value))
             return QString();
         s.replace(m.capturedStart(0), m.capturedLength(0), value);
     }
@@ -184,9 +237,88 @@ bool hasWildcard(const QString &segment)
     return segment.contains(QLatin1Char('*')) || segment.contains(QLatin1Char('?'));
 }
 
+/// What an entry is, asked of the filesystem once. A junction or a symbolic link answers
+/// as a link whatever it points at: in Qt 6 a junction is *not* a symlink —
+/// QFileInfo::isSymLink() is false for it and QDirIterator walks straight through — so
+/// the question is put to the attributes directly, where a junction, a symlink and a
+/// mount point all carry FILE_ATTRIBUTE_REPARSE_POINT. A file with the attribute (an
+/// app-execution alias, a cloud placeholder, a WOF-compressed file) is still a file to
+/// delete; a directory with it is a door into somewhere else, and is never opened.
+enum class EntryKind { Missing, File, FileLink, Directory, DirectoryLink };
+
+#ifdef Q_OS_WIN
+/// The native spelling with the long-path prefix, so a temp tree deeper than MAX_PATH
+/// answers like any other rather than "not found". Everything here is absolute and
+/// already clean, which is what the prefix requires.
+QString longNative(const QString &path)
+{
+    QString native = QDir::toNativeSeparators(path);
+    if (!native.startsWith(QLatin1String("\\\\")))
+        native.prepend(QLatin1String("\\\\?\\"));
+    return native;
+}
+
+const wchar_t *wide(const QString &s)
+{
+    return reinterpret_cast<const wchar_t *>(s.utf16());
+}
+#endif
+
+EntryKind kindOf(const QString &path)
+{
+#ifdef Q_OS_WIN
+    const QString native = longNative(path);
+    const DWORD attrs = GetFileAttributesW(wide(native));
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return EntryKind::Missing;
+    const bool dir = attrs & FILE_ATTRIBUTE_DIRECTORY;
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+        return dir ? EntryKind::DirectoryLink : EntryKind::FileLink;
+    return dir ? EntryKind::Directory : EntryKind::File;
+#else
+    const QFileInfo info(path);
+    if (info.isSymLink())
+        return info.isDir() ? EntryKind::DirectoryLink : EntryKind::FileLink;
+    if (info.isDir())
+        return EntryKind::Directory;
+    return info.isFile() ? EntryKind::File : EntryKind::Missing;
+#endif
+}
+
+/// Removes a directory link — a junction, a directory symlink — and never what it points
+/// at. RemoveDirectoryW deletes a reparse point as the single entry it is, and refuses a
+/// real folder that still holds anything, so even a misjudged entry cannot cost a tree.
+void unlinkDirectory(const QString &path)
+{
+#ifdef Q_OS_WIN
+    const QString native = longNative(path);
+    const DWORD attrs = GetFileAttributesW(wide(native));
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return;
+    if (attrs & FILE_ATTRIBUTE_READONLY)
+        SetFileAttributesW(wide(native), attrs & ~DWORD(FILE_ATTRIBUTE_READONLY));
+    RemoveDirectoryW(wide(native));
+#else
+    if (!QFile::remove(path))
+        QDir().rmdir(path);
+#endif
+}
+
+/// A directory's immediate children, hidden and system ones included. Nothing here
+/// recurses on Qt's behalf: the walkers below go down themselves, one directory at a
+/// time, so that a link is seen before it is entered.
+QFileInfoList children(const QString &dir)
+{
+    return QDir(dir).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System
+                                   | QDir::NoDotAndDotDot);
+}
+
 /// The existing paths a pattern names. Segments with wildcards are matched against the
 /// directory they sit in; a final `*` lists the folder's contents, which is what "the
-/// contents go, the folder stays" means downstream.
+/// contents go, the folder stays" means downstream. A wildcard segment in the middle of
+/// a pattern ("User Data\*\Cache") does not match a junction: a profile folder that is
+/// really a door elsewhere is not walked through. A junction that the final `*` lists is
+/// returned as itself, and the delete pass unlinks it without looking inside.
 QStringList expand(const QString &pattern)
 {
     const QString expanded = expandVars(pattern);
@@ -208,8 +340,12 @@ QStringList expand(const QString &pattern)
                 const QDir::Filters filters = (last ? QDir::Files | QDir::Dirs : QDir::Dirs)
                                               | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot;
                 const QStringList entries = dir.entryList({segment}, filters);
-                for (const QString &entry : entries)
-                    next << dir.filePath(entry);
+                for (const QString &entry : entries) {
+                    const QString candidate = dir.filePath(entry);
+                    if (!last && kindOf(candidate) == EntryKind::DirectoryLink)
+                        continue;
+                    next << candidate;
+                }
             } else {
                 const QString candidate = QDir(base).filePath(segment);
                 if (QFileInfo::exists(candidate))
@@ -228,42 +364,67 @@ struct Tally
     qint64 skipped = 0;
 };
 
+/// The newest of the three timestamps a file carries. Modification alone is not enough:
+/// a file copied into a temp folder yesterday keeps the modification time it had at its
+/// source, which may be years old, and an archive that was just unpacked is the same.
+/// Creation says when it arrived here; the metadata change covers a rename or an
+/// attribute set on something older. An unknown time is ignored rather than treated as
+/// the epoch.
+QDateTime newestTime(const QFileInfo &info)
+{
+    QDateTime newest;
+    for (const QFile::FileTime which : {QFile::FileModificationTime, QFile::FileBirthTime,
+                                        QFile::FileMetadataChangeTime}) {
+        const QDateTime t = info.fileTime(which);
+        if (t.isValid() && (!newest.isValid() || t > newest))
+            newest = t;
+    }
+    return newest;
+}
+
 bool oldEnough(const QFileInfo &info, int keepDays)
 {
     if (keepDays <= 0)
         return true;
-    return info.lastModified() < QDateTime::currentDateTime().addDays(-keepDays);
+    const QDateTime newest = newestTime(info);
+    // A file with no readable time at all is left where it is: "old enough" is a claim,
+    // and there is nothing to base it on.
+    return newest.isValid() && newest < QDateTime::currentDateTime().addDays(-keepDays);
 }
 
-/// Sizes everything under \a path that a clean would remove. Symlinks and junctions are
-/// counted as nothing and never followed: a junction out of a temp folder into a real one
-/// is exactly the shape a size walk must not go down.
-void measurePath(const QString &path, int keepDays, Tally *tally)
+/// Sizes everything under \a info that a clean would remove. A directory link is counted
+/// as nothing and never entered: a junction out of a temp folder into a real one is
+/// exactly the shape a size walk must not go down. Manual recursion, not QDirIterator,
+/// for the reason kindOf() gives.
+void measureEntry(const QFileInfo &info, int keepDays, Tally *tally)
 {
-    const QFileInfo info(path);
-    if (info.isSymLink())
+    if (interrupted())
         return;
-    if (info.isFile()) {
+    switch (kindOf(info.filePath())) {
+    case EntryKind::Missing:
+    case EntryKind::DirectoryLink:
+        return;
+    case EntryKind::File:
+    case EntryKind::FileLink:
         if (oldEnough(info, keepDays)) {
             tally->bytes += info.size();
             ++tally->files;
         }
         return;
+    case EntryKind::Directory:
+        break;
     }
-    if (!info.isDir())
-        return;
-    QDirIterator it(path, QDir::Files | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
-                    QDirIterator::Subdirectories);
-    while (it.hasNext()) {
+    const QFileInfoList entries = children(info.filePath());
+    for (const QFileInfo &child : entries) {
         if (interrupted())
             return;
-        it.next();
-        const QFileInfo f = it.fileInfo();
-        if (f.isSymLink() || !oldEnough(f, keepDays))
-            continue;
-        tally->bytes += f.size();
-        ++tally->files;
+        measureEntry(child, keepDays, tally);
     }
+}
+
+void measurePath(const QString &path, int keepDays, Tally *tally)
+{
+    measureEntry(QFileInfo(path), keepDays, tally);
 }
 
 void removeFile(const QFileInfo &info, Tally *tally)
@@ -286,58 +447,50 @@ void removeFile(const QFileInfo &info, Tally *tally)
     ++tally->skipped;
 }
 
-/// Removes what measurePath() counted, then the folders that emptied out, bottom-up.
-/// \a self says whether \a path itself goes when it is empty.
-void removePath(const QString &path, int keepDays, bool self, Tally *tally)
+/// Removes what measureEntry() counted, then the folders that emptied out, bottom-up —
+/// the recursion is the ordering. \a self says whether \a info itself goes when it is
+/// empty, or when it is a link.
+///
+/// A directory link anywhere in the tree is unlinked and never entered. Windows.old keeps
+/// a Users\<name> tree whose AppData junctions point at the *live* profile, and a temp
+/// folder can hold a junction into a project; walking either would empty the target and
+/// then remove the link, which is the data loss this walker exists to rule out.
+void removeEntry(const QFileInfo &info, int keepDays, bool self, Tally *tally)
 {
-    const QFileInfo info(path);
-    if (info.isSymLink()) {
-        // A junction or a symlink at the top level: unlink the link, never its target.
-        if (self && !QFile::remove(path))
-            QDir().rmdir(path);
+    if (interrupted())
         return;
-    }
-    if (info.isFile()) {
+    const QString path = info.filePath();
+    switch (kindOf(path)) {
+    case EntryKind::Missing:
+        return;
+    case EntryKind::DirectoryLink:
+        if (self)
+            unlinkDirectory(path);
+        return;
+    case EntryKind::File:
+    case EntryKind::FileLink:
         if (oldEnough(info, keepDays))
             removeFile(info, tally);
         return;
+    case EntryKind::Directory:
+        break;
     }
-    if (!info.isDir())
-        return;
 
-    QStringList dirs;
-    QDirIterator it(path, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
-                    QDirIterator::Subdirectories);
-    while (it.hasNext()) {
+    const QFileInfoList entries = children(path);
+    for (const QFileInfo &child : entries) {
         if (interrupted())
             return;
-        it.next();
-        const QFileInfo f = it.fileInfo();
-        if (f.isSymLink()) {
-            // Inside the tree: unlink, do not descend. QDirIterator already does not
-            // follow it, so all that is left is the entry itself.
-            if (!QFile::remove(f.filePath()))
-                QDir().rmdir(f.filePath());
-            continue;
-        }
-        if (f.isDir()) {
-            dirs << f.filePath();
-            continue;
-        }
-        if (oldEnough(f, keepDays))
-            removeFile(f, tally);
+        removeEntry(child, keepDays, true, tally);
     }
-
-    // Deepest first, so a parent is only tried after its children have had their turn.
     // rmdir refuses a folder that still holds anything, which is what keeps a folder
-    // that lost only some of its files.
-    std::sort(dirs.begin(), dirs.end(), [](const QString &a, const QString &b) {
-        return a.size() > b.size();
-    });
-    for (const QString &dir : std::as_const(dirs))
-        QDir().rmdir(dir);
+    // that lost only some of its files — or none, because they were too young.
     if (self)
         QDir().rmdir(path);
+}
+
+void removePath(const QString &path, int keepDays, bool self, Tally *tally)
+{
+    removeEntry(QFileInfo(path), keepDays, self, tally);
 }
 
 /// The full path of one of the Windows console tools, from System32 and nowhere else.
@@ -347,11 +500,18 @@ QString tool(const char *name)
 }
 
 /// Runs a program to completion in this (worker) thread and returns its exit code, -1 when
-/// it could not be started. Output is collected for the caller that wants it.
+/// it could not be started, was killed by a cancel, or ran past \a timeoutMs. Output is
+/// collected for the caller that wants it.
+///
+/// The wait is sliced so a cancel — the window closing, mostly — lands within a quarter
+/// second: the child is killed here, on the thread that owns the QProcess, and the
+/// worker unwinds to its loop, which reads the same flag and stops. DISM is killed like
+/// anything else; component-store servicing is transactional and picks itself up at the
+/// next servicing pass, which beats holding the exit for as long as it takes.
 int run(const QString &program, const QStringList &arguments, QString *output = nullptr,
         int timeoutMs = 30 * 60 * 1000)
 {
-    if (program.isEmpty() || !QFileInfo::exists(program))
+    if (program.isEmpty() || !QFileInfo::exists(program) || interrupted())
         return -1;
     QProcess process;
     process.setProgram(program);
@@ -364,10 +524,17 @@ int run(const QString &program, const QStringList &arguments, QString *output = 
     process.start();
     if (!process.waitForStarted(10000))
         return -1;
-    if (!process.waitForFinished(timeoutMs)) {
-        process.kill();
-        process.waitForFinished(5000);
-        return -1;
+
+    QElapsedTimer clock;
+    clock.start();
+    while (!process.waitForFinished(250)) {
+        if (process.state() == QProcess::NotRunning)
+            break;
+        if (interrupted() || clock.elapsed() > timeoutMs) {
+            process.kill();
+            process.waitForFinished(5000);
+            return -1;
+        }
     }
     if (output)
         *output = Console::decode(process.readAll()).trimmed();
@@ -375,46 +542,52 @@ int run(const QString &program, const QStringList &arguments, QString *output = 
 }
 
 /// Runs a PowerShell script through a file, the way ActionEngine does — a -Command line
-/// would have to survive two rounds of quoting — and returns what it printed.
+/// would have to survive two rounds of quoting — and returns what it printed. The file
+/// goes through Scratch, which puts it where only an administrator can write: this
+/// process is elevated, and a script it is about to run must not sit in a folder every
+/// process of the same user can swap a file into.
 int runPowerShell(const QString &script, QString *output)
 {
     const QString powershell = WinPaths::powershell();
     if (powershell.isEmpty())
         return -1;
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    QDir().mkpath(dir);
-    const QString path = dir + QStringLiteral("/cleaner.ps1");
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    QString error;
+    const QString path = Scratch::writeScript(
+        QStringLiteral("cleaner"), QStringLiteral("$ErrorActionPreference = 'Stop'\n") + script,
+        &error);
+    if (path.isEmpty()) {
+        qWarning("cleaner: %s", qUtf8Printable(error));
         return -1;
-    file.write("\xEF\xBB\xBF");
-    file.write("$ErrorActionPreference = 'Stop'\n");
-    file.write(script.toUtf8());
-    file.write("\n");
-    file.close();
-    return run(powershell,
-               {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"),
-                QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
-                QStringLiteral("-File"), QDir::toNativeSeparators(path)},
-               output);
+    }
+    const int code = run(powershell,
+                         {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"),
+                          QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
+                          QStringLiteral("-File"), QDir::toNativeSeparators(path)},
+                         output);
+    Scratch::discard(path);
+    return code;
 }
 
-/// "bytes|count" for the shadow copies on the machine.
-bool measureShadows(qint64 *bytes, qint64 *count)
+/// "bytes|copies|volumes" for the shadow copies on the machine. A clean keeps the newest
+/// copy on each volume, so the number of volumes is what the removable count is short by.
+bool measureShadows(qint64 *bytes, qint64 *count, qint64 *volumes)
 {
     QString out;
     const int code = runPowerShell(QStringLiteral(
         "$used = (Get-CimInstance Win32_ShadowStorage -ErrorAction SilentlyContinue | "
         "Measure-Object -Property UsedSpace -Sum).Sum\n"
-        "$n = @(Get-CimInstance Win32_ShadowCopy -ErrorAction SilentlyContinue).Count\n"
-        "Write-Output ('{0}|{1}' -f [int64]$used, [int64]$n)"), &out);
+        "$copies = @(Get-CimInstance Win32_ShadowCopy -ErrorAction SilentlyContinue)\n"
+        "$volumes = @($copies | Select-Object -ExpandProperty VolumeName -Unique).Count\n"
+        "Write-Output ('{0}|{1}|{2}' -f [int64]$used, [int64]$copies.Count, [int64]$volumes)"),
+        &out);
     if (code != 0)
         return false;
     const QStringList parts = out.section(QLatin1Char('\n'), -1).split(QLatin1Char('|'));
-    if (parts.size() != 2)
+    if (parts.size() != 3)
         return false;
     *bytes = parts.at(0).trimmed().toLongLong();
     *count = parts.at(1).trimmed().toLongLong();
+    *volumes = parts.at(2).trimmed().toLongLong();
     return true;
 }
 
@@ -451,6 +624,7 @@ bool measureRecycleBin(qint64 *bytes, qint64 *items)
 
 void Worker::scan()
 {
+    t_stop = &m_stop;
     for (const Target &t : targets()) {
         if (interrupted())
             break;
@@ -475,13 +649,16 @@ void Worker::scan()
         case Kind::ShadowCopies: {
             qint64 bytes = 0;
             qint64 count = 0;
-            if (measureShadows(&bytes, &count))
-                // What a clean frees is every copy but the newest; the storage figure is
-                // for all of them, and CIM does not split it, so the count is the honest
-                // number and the size an upper bound.
-                Q_EMIT measured(t.id, count > 1 ? bytes : 0, qMax<qint64>(0, count - 1));
-            else
+            qint64 volumes = 0;
+            if (measureShadows(&bytes, &count, &volumes)) {
+                // What a clean frees is every copy but the newest on each volume; the
+                // storage figure is for all of them, and CIM does not split it, so the
+                // count is the honest number and the size an upper bound.
+                const qint64 removable = qMax<qint64>(0, count - volumes);
+                Q_EMIT measured(t.id, removable > 0 ? bytes : 0, removable);
+            } else {
                 Q_EMIT measured(t.id, -1, 0);
+            }
             break;
         }
         case Kind::ComponentStore:
@@ -496,6 +673,7 @@ void Worker::scan()
 
 void Worker::clean(const QStringList &ids)
 {
+    t_stop = &m_stop;
     qint64 total = 0;
     for (const Target &t : targets()) {
         if (!ids.contains(t.id))
@@ -517,12 +695,19 @@ void Worker::clean(const QStringList &ids)
                         // Windows.old and the upgrade folders belong to TrustedInstaller
                         // and SYSTEM, with an ACL that turns an administrator away; the
                         // same two tools the take-ownership verb uses, from System32.
+                        // icacls gets /L so it rewrites the ACL of a junction or symlink
+                        // rather than of what it points at, as ownership.cpp does.
+                        // takeown has no such switch and does follow links; that is
+                        // tolerable only because the delete pass below never enters a
+                        // directory link, so an ACL takeown widened through one is not
+                        // followed by a removal through it.
                         const QString native = QDir::toNativeSeparators(path);
                         run(tool("takeown.exe"), {QStringLiteral("/F"), native, QStringLiteral("/R"),
                                                   QStringLiteral("/D"), QStringLiteral("Y")});
                         run(tool("icacls.exe"), {native, QStringLiteral("/grant:r"),
                                                  QStringLiteral("*S-1-5-32-544:F"), QStringLiteral("/T"),
-                                                 QStringLiteral("/C"), QStringLiteral("/Q")});
+                                                 QStringLiteral("/C"), QStringLiteral("/L"),
+                                                 QStringLiteral("/Q")});
                     }
                     // A pattern that named the folder outright takes the folder with it;
                     // a `\*` pattern already expanded to the children, each of which goes
@@ -572,17 +757,23 @@ void Worker::clean(const QStringList &ids)
         case Kind::ShadowCopies: {
             qint64 before = 0;
             qint64 count = 0;
-            measureShadows(&before, &count);
+            qint64 volumes = 0;
+            measureShadows(&before, &count, &volumes);
             QString out;
+            // Per volume, not globally: sorted as one list, the newest copy of a second
+            // volume is older than the newest of the first and would go with the rest,
+            // leaving that volume with no restore point at all.
             const int code = runPowerShell(QStringLiteral(
-                "Get-CimInstance Win32_ShadowCopy | Sort-Object InstallDate | "
-                "Select-Object -SkipLast 1 | Remove-CimInstance"), &out);
+                "Get-CimInstance Win32_ShadowCopy | Group-Object -Property VolumeName | "
+                "ForEach-Object { $_.Group | Sort-Object InstallDate | Select-Object -SkipLast 1 } | "
+                "Remove-CimInstance"), &out);
             if (code != 0) {
                 error = out.section(QLatin1Char('\n'), 0, 0);
             } else {
                 qint64 after = 0;
                 qint64 left = 0;
-                measureShadows(&after, &left);
+                qint64 volumesLeft = 0;
+                measureShadows(&after, &left, &volumesLeft);
                 tally.bytes = qMax<qint64>(0, before - after);
                 tally.files = qMax<qint64>(0, count - left);
             }
@@ -635,12 +826,22 @@ Engine::Engine(QObject *parent)
 
 Engine::~Engine()
 {
-    // A clean in the middle of DISM cannot be interrupted quickly; give it a moment and
-    // then let the process end rather than hold the exit for the whole of it.
+    // Cooperative, and then a real wait: a QThread destroyed while it is still running
+    // aborts the process, and terminate() leaves the child and the filesystem wherever
+    // they were. The walkers stop between entries and the process wait within a quarter
+    // second, so this is short in practice even in the middle of DISM.
+    cancel();
+    // The QThread flag too, here and not in cancel(): it only clears when the thread is
+    // started again, so a cancel() that set it would leave every later job dead on
+    // arrival. This thread is not coming back.
     m_thread->requestInterruption();
     m_thread->quit();
-    if (!m_thread->wait(15000))
-        m_thread->terminate();
+    m_thread->wait();
+}
+
+void Engine::cancel()
+{
+    m_worker->requestStop();
 }
 
 void Engine::scan()
@@ -648,6 +849,7 @@ void Engine::scan()
     if (busy())
         return;
     m_scanning = true;
+    m_worker->clearStop();
     Worker *worker = m_worker;
     QMetaObject::invokeMethod(worker, [worker] { worker->scan(); }, Qt::QueuedConnection);
 }
@@ -657,6 +859,7 @@ void Engine::clean(const QStringList &ids)
     if (busy() || ids.isEmpty())
         return;
     m_cleaning = true;
+    m_worker->clearStop();
     Worker *worker = m_worker;
     QMetaObject::invokeMethod(worker, [worker, ids] { worker->clean(ids); }, Qt::QueuedConnection);
 }

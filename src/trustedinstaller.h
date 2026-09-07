@@ -12,6 +12,12 @@
 // parent's primary token, so it comes up as TrustedInstaller. Nothing is written anywhere
 // on the machine to make this happen; the elevated token Arbitrium already runs with is
 // what makes it allowed, and a standard token cannot do it at all.
+//
+// Nothing in this file touches the interface, and nothing here translates: the outcome
+// comes back as an i18n key, and the page turns it into words on its own thread. That is
+// what lets the page run launch() through QtConcurrent — the service start is polled for
+// up to fifteen seconds, and the PATH search can stall on a mapped drive that is not
+// answering, neither of which belongs on the GUI thread.
 
 #pragma once
 
@@ -22,10 +28,10 @@ namespace TrustedInstaller {
 struct Result
 {
     bool ok = false;
-    quint32 pid = 0;   ///< the launched process id, when ok
-    QString program;   ///< the file that was started: what resolve() made of the target
-    QString summary;   ///< one translated line for the status bar and the row
-    QString detail;    ///< the Win32 step that failed and its message, when not ok
+    quint32 pid = 0;      ///< the launched process id, when ok
+    QString program;      ///< the file that was started: what resolve() made of the target
+    QString summaryKey;   ///< i18n key of the one-line outcome, for the status bar and the row
+    QString detail;       ///< the Win32 step that failed and its message, when not ok
 };
 
 /// Launches \a program under the TrustedInstaller account. An executable (.exe/.com/.scr)
@@ -33,14 +39,21 @@ struct Result
 /// through the shell as a child of a TrustedInstaller cmd, so it runs in whatever handler
 /// its type is associated with, also as TrustedInstaller. \a workingDir defaults to the
 /// target's own folder. Windows only.
+///
+/// Blocks, for as long as the service takes to come up; call it from a worker thread.
+/// Safe there: it reads its arguments and the machine, and nothing of the page's.
 Result launch(const QString &program, const QString &arguments = QString(),
               const QString &workingDir = QString());
 
 /// The file \a program names: itself when it exists; for a bare name with no folder in
-/// it, what a shell would run — the PATH search with .exe assumed when no extension is
-/// given, then the App Paths registry, which is how "code" or "chrome" resolve without
-/// being on PATH. Empty when nothing is found. launch() goes through this, so the target
-/// field takes "notepad" as well as a path.
+/// it, what a careful shell would run — System32, the Windows folder and then the absolute
+/// entries of PATH, with .exe assumed when no extension is given, then the machine-wide
+/// App Paths registry (HKLM), which is how "code" or "chrome" resolve without being on
+/// PATH. Never the current directory, never this executable's own folder, never a
+/// relative PATH entry and never the per-user App Paths: this process is elevated, and
+/// each of those is a place an unelevated process of the same user can put a file.
+/// Empty when nothing is found. launch() goes through this, so the target field takes
+/// "notepad" as well as a path. Blocks like launch() does when PATH holds a dead drive.
 QString resolve(const QString &program);
 
 /// True when this can work at all: Windows, and an elevated token. The page dims its

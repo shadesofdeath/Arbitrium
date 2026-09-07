@@ -26,11 +26,14 @@
 #     worse than a release that does not exist yet.
 #
 # Both files also get a build provenance attestation, and a third asset carries their
-# SHA-256 sums. Nothing is signed here in the sense Windows means it — the executable
-# carries no Authenticode signature and this workflow does not give it one — but the
-# attestation is a signed statement about the two files' digests, kept by GitHub against
-# this repository, so a user who has downloaded the executable can ask which commit and
-# which run of this workflow produced it:
+# SHA-256 sums. When the ARBITRIUM_SIGNING_KEY secret exists a fourth asset carries an
+# Ed25519 signature over that sums file, which is what the updater inside the app
+# verifies before it installs anything (src/releasekey.h explains the key). Nothing is
+# signed here in the sense Windows means it — the executable carries no Authenticode
+# signature and this workflow does not give it one — but the attestation is a signed
+# statement about the two files' digests, kept by GitHub against this repository, so a
+# user who has downloaded the executable can ask which commit and which run of this
+# workflow produced it:
 #
 #     gh attestation verify Arbitrium-v<version>-win64.exe --repo shadesofdeath/Arbitrium
 #
@@ -86,6 +89,7 @@ jobs:
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
+      release_key: ${{ steps.resolve.outputs.release_key }}
     steps:
       - uses: actions/checkout@v4
 
@@ -126,6 +130,14 @@ jobs:
           echo "tag=$tag"         >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+          # The public key the updater built from this source verifies releases against,
+          # read off src/releasekey.h so the publish job — which has no checkout — can
+          # tell whether the private key it holds is the matching half, or whether it
+          # holds one at all when the updater is going to insist on a signature.
+          key=$(sed -n 's/^constexpr const char \*PublicKeyBase64 = "\([^"]*\)".*/\1/p' src/releasekey.h)
+          echo "release_key=$key" >> "$GITHUB_OUTPUT"
+          echo "release key in source: ${key:-<none>}"
+
           # The same guard CMake applies on a Windows configure. Catching a mismatch here
           # is cheaper than shipping an executable that disagrees with its own tag.
           project=$(sed -n 's/^project(Arbitrium VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
@@ -140,6 +152,42 @@ jobs:
           grep -q "version=\"$version\.0\"" resources/Arbitrium.manifest \
             || { echo "::error::the manifest does not carry $version.0"; exit 1; }
           echo "version $version checks out in all three files"
+
+      # The newest versioned heading in CHANGELOG.md has to be this release's. The notes
+      # step further down extracts a section by version and fails when there is none, but
+      # a section that exists lower in the file passes it — a tag cut before the changelog
+      # was written would publish with an older release's notes and say nothing. An
+      # `## [Unreleased]` heading above the versioned ones is not a version and is skipped;
+      # it is where entries wait between releases.
+      - name: Check CHANGELOG.md leads with this version
+        shell: bash
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          top=$(awk '/^## \[[0-9]/ { sub(/^## \[/, ""); sub(/\].*/, ""); print; exit }' CHANGELOG.md)
+          if [ "$top" != "$VERSION" ]; then
+            echo "::error::CHANGELOG.md's newest section is [${top:-none}], the tag says $VERSION"
+            exit 1
+          fi
+          echo "CHANGELOG.md leads with [$VERSION]"
+
+      # The same check ci.yml runs on every push, here as well because a tag can name a
+      # commit CI never saw — tagged and pushed together, or pushed while CI was still
+      # red — and a catalogue that fails it is a page that comes up empty in the very
+      # executable this workflow publishes. Standard library only, so the interpreter is
+      # the only dependency; pinned to a version, as ci.yml pins it, so that a check that
+      # is supposed to be deterministic changes when this line does and not when the
+      # runner image is rebuilt.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check the data files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/check-data.py
 
       # Every one of these is copied into the zip by the Package step, which runs in
       # `build`, most of an hour of Qt compilation later. Counted here instead, thirty
@@ -513,15 +561,27 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # Every action in this job is pinned to a commit rather than to a major tag, because
+      # this is the job whose token can create a release and move a tag. A tag is a name
+      # its owner can point somewhere else, which is how a compromised action reaches the
+      # workflows that trust it; a commit is the bytes. The `# vN.N.N` beside each SHA is
+      # the release the SHA was when it was written down, for a reader — nothing acts on
+      # it. To move one:
+      #
+      #     gh api repos/<owner>/<repo>/git/ref/tags/<tag> --jq .object
+      #
+      # and when that answers with type "tag" rather than "commit" (an annotated tag), follow
+      # it through repos/<owner>/<repo>/git/tags/<sha> to the commit it names.
+      #
       # No checkout. This job needs the two artefacts and nothing else — the notes were
       # written by `check`, which had the repository. Every gh call therefore names the
       # repository with -R: without a working tree gh has no remote to infer it from, and
       # the first run of this job died on "not a git repository" after a clean build.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: Arbitrium-v${{ needs.check.outputs.version }}-win64
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-notes
 
@@ -563,6 +623,73 @@ jobs:
             > "Arbitrium-v$version-win64.sha256"
           cat "Arbitrium-v$version-win64.sha256"
 
+      # The part the sums file cannot do for itself: an Ed25519 signature over its exact
+      # bytes, by a key that lives in a repository secret and nowhere GitHub can reach
+      # through a token. The updater carries the public half (src/releasekey.h) and, once
+      # it does, refuses a release without a matching .sha256.sig — so a leaked token, a
+      # compromised action or a proxy with a root on the user's machine can replace the
+      # executable and the sums together and still not produce an update that installs.
+      #
+      # Three states, decided by what the source says and what the secret holds:
+      #   * key in source, secret present, and they agree — sign, and the release is one
+      #     the shipped updater accepts;
+      #   * key in source but no secret, or a secret whose public half is not the one in
+      #     source — stop before anything is uploaded, because every copy of the updater
+      #     out there would refuse this release anyway, and "published but uninstallable"
+      #     is exactly the shape of failure this workflow exists to prevent;
+      #   * no key in source — publish unsigned as before, warning, and still sign if a
+      #     secret happens to be there (harmless, and it lets the key be tried out on a
+      #     release before the source starts demanding it).
+      #
+      # The private key touches the disk for the length of two openssl calls, under a
+      # umask that keeps it to this user, and is shredded after. The public half derived
+      # from it is printed so the log shows what src/releasekey.h has to contain.
+      - name: Sign the sums
+        id: sign
+        env:
+          ARBITRIUM_SIGNING_KEY: ${{ secrets.ARBITRIUM_SIGNING_KEY }}
+          EMBEDDED_KEY: ${{ needs.check.outputs.release_key }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.check.outputs.version }}"
+          sums="Arbitrium-v$version-win64.sha256"
+
+          if [ -z "${ARBITRIUM_SIGNING_KEY:-}" ]; then
+            if [ -n "${EMBEDDED_KEY:-}" ]; then
+              echo "::error::src/releasekey.h carries a release key, so the updater will demand a signature, but the ARBITRIUM_SIGNING_KEY secret is not set"
+              exit 1
+            fi
+            echo "::warning::no ARBITRIUM_SIGNING_KEY secret — this release is published unsigned; see src/releasekey.h"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          umask 077
+          printf '%s\n' "$ARBITRIUM_SIGNING_KEY" > signing-key.pem
+          trap 'shred -u signing-key.pem 2>/dev/null || rm -f signing-key.pem' EXIT
+
+          derived=$(openssl pkey -in signing-key.pem -pubout -outform DER | tail -c 32 | base64 -w0)
+          echo "public key derived from the secret: $derived"
+          if [ -n "${EMBEDDED_KEY:-}" ] && [ "$derived" != "$EMBEDDED_KEY" ]; then
+            echo "::error::the ARBITRIUM_SIGNING_KEY secret does not match the key in src/releasekey.h ($EMBEDDED_KEY); the shipped updater would refuse this release"
+            exit 1
+          fi
+          if [ -z "${EMBEDDED_KEY:-}" ]; then
+            echo "::warning::signed, but src/releasekey.h is empty: the updater built from this source does not check signatures yet"
+          fi
+
+          openssl pkeyutl -sign -inkey signing-key.pem -rawin -in "$sums" -out sums.sig.bin
+          base64 -w0 sums.sig.bin > "$sums.sig"
+
+          # Read back with the public half, the way the updater will, before anything
+          # is uploaded. A signature that does not verify here is not a signature.
+          openssl pkey -in signing-key.pem -pubout -out signing-key.pub
+          openssl pkeyutl -verify -pubin -inkey signing-key.pub -rawin -in "$sums" -sigfile sums.sig.bin
+          rm -f sums.sig.bin signing-key.pub
+          echo "signed $sums ($(wc -c < "$sums.sig") bytes of base64)"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
       # Binds each file's digest to this repository, this commit and this run of this
       # workflow, signs that statement with a short-lived Sigstore certificate, and
       # stores it against the repository. Verifying it needs no key from anyone:
@@ -586,13 +713,13 @@ jobs:
       # The sums file is deliberately not a subject. It is not what establishes
       # provenance, and attesting it would imply that it was.
       - name: Attest the executable and the zip
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             Arbitrium-v${{ needs.check.outputs.version }}-win64.exe
             Arbitrium-v${{ needs.check.outputs.version }}-win64.zip
 
-      - name: Publish the release and attach all three files
+      - name: Publish the release and attach the files
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -603,6 +730,11 @@ jobs:
           exe="Arbitrium-v$version-win64.exe"
           zip="Arbitrium-v$version-win64.zip"
           sums="Arbitrium-v$version-win64.sha256"
+          files=("$exe" "$zip" "$sums")
+          # The signature is a fourth asset only on a signed release; see "Sign the sums".
+          if [ "${{ steps.sign.outputs.signed }}" = "true" ]; then
+            files+=("$sums.sig")
+          fi
 
           # gh creates the tag itself from --target, which is one less thing to get wrong:
           # `git tag` on a runner needs a committer identity nobody has configured, and
@@ -618,7 +750,7 @@ jobs:
               --notes-file notes.md
           fi
 
-          gh release upload "$tag" -R "$GITHUB_REPOSITORY" "$exe" "$zip" "$sums" --clobber
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" "${files[@]}" --clobber
 
       - name: Read the assets back off the release
         env:
@@ -642,9 +774,15 @@ jobs:
           # two lines of sha256sum output come to a little under two hundred bytes. A
           # megabyte floor on the sums file would fail every release; no floor at all
           # would accept the empty asset a half-finished upload leaves behind.
-          for spec in "Arbitrium-v$version-win64.exe:1000000" \
-                      "Arbitrium-v$version-win64.zip:1000000" \
-                      "Arbitrium-v$version-win64.sha256:100"; do
+          specs=("Arbitrium-v$version-win64.exe:1000000"
+                 "Arbitrium-v$version-win64.zip:1000000"
+                 "Arbitrium-v$version-win64.sha256:100")
+          # Base64 of 64 signature bytes is 88 characters; 80 leaves room for nothing
+          # smaller than a real signature.
+          if [ "${{ steps.sign.outputs.signed }}" = "true" ]; then
+            specs+=("Arbitrium-v$version-win64.sha256.sig:80")
+          fi
+          for spec in "${specs[@]}"; do
             name="${spec%:*}"
             floor="${spec##*:}"
             size=$(awk -v n="$name" '$1 == n { print $2 }' assets.txt)

@@ -46,7 +46,8 @@ open a pull request that touches any of those.
 
 ## The data files
 
-The catalogue, the actions and the translations are read at runtime out of the compiled
+The six files under `resources/data/` — the catalogue, the actions, the God Mode links,
+WinUtil's two catalogues and the translations — are read at runtime out of the compiled
 resource, so a malformed one is not a build error — it is a page that comes up empty. The
 checker that stands in for the compiler is:
 
@@ -54,7 +55,7 @@ checker that stands in for the compiler is:
 python tools/check-data.py
 ```
 
-Standard library only, twelve checks, and CI runs it on every commit. Run it before every
+Standard library only, eighteen checks, and CI runs it on every commit. Run it before every
 commit that touches `resources/data/`.
 
 ## Adding or fixing a tweak
@@ -75,6 +76,13 @@ A row looks like this:
 
 The rules that reviews actually check:
 
+- **The id is lowercase-kebab, and it never changes.** `^[a-z0-9]+(-[a-z0-9]+)*$`, with
+  the category's prefix in front. Presets, the registry journal and the pending stash
+  all name a tweak by its id, spelled exactly, so renaming one strands every file that
+  holds it. When a rename is unavoidable, add the old spelling to the top-level
+  `renamed` object in the same commit (`"old-id": "new-id"`); `Migration::canonicalTweakId`
+  maps it on every read, and the checker refuses a target that is not a live row or a
+  source that still is one.
 - **The row does what its name says, for the value it writes.** Check the value against
   Microsoft's documentation or the `.admx` it comes from, not against another tweaker's
   list — several rows that came from lists were found writing values Windows never reads.
@@ -87,9 +95,11 @@ The rules that reviews actually check:
 - **Types are Windows' types.** `MouseSpeed`, `InitialKeyboardIndicators` and the like are
   `REG_SZ` even though they hold numbers. DWORD data is decimal in the catalogue; hex is not
   parsed.
-- **One owner per registry value.** Two rows writing the same value fight each other; the
-  checker does not catch this yet, so search the file for the value name first. Services
-  are synthesised from the machine — do not add a row that writes `Services\<name>\Start`.
+- **One owner per registry value.** Two rows writing the same value fight each other, and
+  the checker catches only one case of it, so search the file for the value name first.
+  The case it catches: services are synthesised from the machine — do not add a row that
+  writes `Services\<name>\Start`. (A kernel driver's `Start` is different, since the
+  Services page does not list drivers; the checker keeps the allowed drivers by name.)
 - **Positions, not switches, where Windows has positions.** A setting with three states is
   an `options` row; a numeric one is a `range`. Read how `ch-launchto` and
   `cln-do-cache-age` are written.
@@ -103,7 +113,10 @@ The rules that reviews actually check:
   away carries `"risk": "cost"`; one that touches security, updates or activation carries
   `"risk": "unsafe"`. The row draws the word in amber or red ahead of the description. A
   row that only stops data leaving the machine has no `risk` at all — the badge means
-  something only while most rows do not wear one.
+  something only while most rows do not wear one. On an `options` row whose danger sits
+  in one or two positions rather than in the row — `ch-uac`'s "Hiç", the "Kapalı" of
+  `sec-defender-pua` — put the field inside those option objects instead, so the
+  positions that are safe do not wear a warning they have not earned.
 - **Every row has its ten translations**: `tweak.<id>.name` and `tweak.<id>.desc` in
   `i18n.json`, and `opt.<label>` for every option label that carries a word. The checker
   fails without them.
@@ -132,6 +145,30 @@ fails the action.
   fall back on.
 - Comments explain *why*, in full sentences, and are kept when the code they explain
   changes. A comment that names a bug the code prevents is the most useful kind.
+
+## Releasing
+
+A release is a tag. `CMakeLists.txt`, `app.rc` and both manifests carry the version (CMake
+refuses a build where they disagree), `CHANGELOG.md`'s newest `## [x.y.z]` heading has to be that
+version (the workflow refuses otherwise), and pushing `vx.y.z` runs `release.yml`, which builds
+the static executable, checks it, signs the sums, attests, and publishes. `dry_run` from the
+Actions tab does everything but publish.
+
+**The release key.** The updater inside the app verifies each release's `.sha256` against an
+Ed25519 signature (`.sha256.sig`) before it downloads anything, once a public key is compiled in.
+Making the key is a one-off, on a machine that is not a CI runner:
+
+```bash
+openssl genpkey -algorithm ed25519 -out arbitrium-release.pem
+openssl pkey -in arbitrium-release.pem -pubout -outform DER | tail -c 32 | base64 -w0
+```
+
+The second command prints 44 characters; they go between the quotes in `src/releasekey.h`. The
+`.pem` file goes into the repository secret `ARBITRIUM_SIGNING_KEY`, verbatim, and is then kept
+offline — it is the one thing that separates "someone has the GitHub account" from "someone can
+ship an update". The workflow prints the public key it derives from the secret on every release
+and stops before uploading if it does not match the source, or if the source has a key and the
+secret is missing. Losing the private key means a new key and one release users fetch by hand.
 
 ## Pull requests
 

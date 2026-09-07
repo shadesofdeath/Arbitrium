@@ -18,8 +18,12 @@
 //
 // Every field starts at "—" and only ever moves to a real answer, so a stage that fails
 // or a machine that cannot answer leaves the row honest rather than blank. Nothing here
-// writes anything, and nothing here needs an elevated token — a few values simply come
-// back unavailable without one, and say so.
+// changes the machine, and nothing here needs an elevated token — a few values simply
+// come back unavailable without one, and say so. One exception to "writes nothing",
+// stated so it is not a surprise: on a laptop whose firmware does not implement the WMI
+// battery classes, the hardware stage asks powercfg for a battery report, which powercfg
+// can only give as a file. It goes to %TEMP% under this program's name and the process
+// id, and is deleted in the same script that asked for it.
 
 #pragma once
 

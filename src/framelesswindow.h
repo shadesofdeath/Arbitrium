@@ -7,9 +7,18 @@
 // and startSystemResize(), so Aero Snap, edge-drag maximise and the double-click gesture
 // all behave natively even though the frame is ours.
 //
-// The shadow margin collapses to zero when the window is maximised, and also when the
-// screen is too short to afford it — an 820px card plus a literal 80px CSS blur does not
-// fit on a 960pt-tall desktop.
+// The shadow margin collapses to zero when the window is maximised, when it is snapped
+// to an edge of the screen — Windows puts the whole window against that edge, margin
+// included, and 28px of empty shadow between the card and the edge was the gap the
+// snap exists to close — and also when the screen is too short to afford it: an 820px
+// card plus a literal 80px CSS blur does not fit on a 960pt-tall desktop.
+//
+// Windows 11's Snap Layouts flyout opens over whatever answers HTMAXBUTTON to the
+// native hit-test, so the window claims the maximise button's rectangle there and
+// nothing else: the drag, the resize bands and every other control stay Qt's. While
+// the pointer is over that rectangle Windows sends non-client messages instead of
+// client ones, so the hover and the click are relayed to the button from nativeEvent
+// through two hooks a subclass fills in from its chrome.
 //
 // A BorderGlow overlay rides on top of everything and walks a soft light around that
 // border; it is switched from the settings page and is purely decorative.
@@ -49,15 +58,29 @@ Q_SIGNALS:
 protected:
     void paintEvent(QPaintEvent *) override;
     void resizeEvent(QResizeEvent *) override;
+    void moveEvent(QMoveEvent *) override;
     void changeEvent(QEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     bool event(QEvent *) override;
     bool eventFilter(QObject *watched, QEvent *e) override;
+    bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
+
+    /// The maximise button in card coordinates, for the native hit-test; empty when the
+    /// window has none, which is the default and leaves the hit-test alone.
+    virtual QRect maximizeButtonRect() const { return {}; }
+    /// The hover the hit-test relays while the pointer is over that rectangle.
+    virtual void setMaximizeButtonHovered(bool hovered) { Q_UNUSED(hovered); }
 
 private:
     QMargins shadowMargins() const;
     QRect cardRect() const;
+
+    /// Re-reads whether the window sits snapped against the screen's edges and, when
+    /// that changed, collapses or restores the shadow margin. From every move and resize.
+    void updateSnapState();
+    /// The minimum size, the card and the glow put where the current margins say.
+    void applyMargins();
 
     /// The resize edges under  pos.  insideToo says whether the band just inside the
     /// card edge counts as well as the one over the shadow; see eventFilter() for when it
@@ -78,4 +101,8 @@ private:
     QSize m_cardMinimum;
     QPixmap m_shadow;
     bool m_shadowEnabled = true;
+    bool m_snapped = false;           ///< against the screen's edges; the margin is off
+    bool m_maximizeHovered = false;   ///< the pointer is over the button the hit-test owns
+    bool m_maximizePressed = false;   ///< a non-client press on it, awaiting its release
+    bool m_maximizeStyleSet = false;  ///< WS_MAXIMIZEBOX confirmed on the native window
 };

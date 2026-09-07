@@ -40,9 +40,23 @@ struct Info
     /// An i18n key rather than the sentence: the row outlives a language change, and the
     /// list is built once.
     QString riskNoteKey;
+
+    /// The %1 of riskNoteKey, for the one note that takes a number: `svc.risk.dependents`
+    /// carries how many other services list this one in DependOnService. 0 for the
+    /// hand-written notes, which take none.
+    int riskNoteArg = 0;
 };
 
 /// Every Win32 service on this machine, sorted by display name. Read-only, no elevation.
 QVector<Info> enumerate();
+
+/// Tells the service control manager what the registry now says about \a key's start
+/// type. The catalogue writes `Start` and `DelayedAutostart` as plain registry values,
+/// and the SCM only re-reads those at boot: until then services.msc, `sc qc` and every
+/// dependency start still see the old type. This reads the two values back and pushes
+/// them through ChangeServiceConfig / ChangeServiceConfig2, so the change is live at
+/// once. Returns false with \a error when the SCM refuses; the registry write stands
+/// either way and takes effect at the next boot.
+bool syncStartType(const QString &key, QString *error = nullptr);
 
 } // namespace Services

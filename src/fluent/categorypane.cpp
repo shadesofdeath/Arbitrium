@@ -7,6 +7,7 @@
 #include "../theme.h"
 #include "../widgets/smoothscrollarea.h"
 
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QtMath>
@@ -56,7 +57,31 @@ PaneRow::PaneRow(const QString &id, const QString &label, const QString &count,
     setFixedHeight(Height);
     setCursor(Qt::PointingHandCursor);
     setAttribute(Qt::WA_Hover, true);
+    // Tab, not click: the focus ring is for the keyboard user.
+    setFocusPolicy(Qt::TabFocus);
     connect(Theme::notifier(), &Theme::Notifier::appearanceChanged, this, qOverload<>(&QWidget::update));
+}
+
+void PaneRow::keyPressEvent(QKeyEvent *e)
+{
+    switch (e->key()) {
+    case Qt::Key_Space:
+    case Qt::Key_Return:
+    case Qt::Key_Enter:
+        e->accept();
+        Q_EMIT activated(m_id);
+        return;
+    case Qt::Key_Up:
+    case Qt::Key_Down:
+        // The rows are created top to bottom, so the tab chain runs down the list: the
+        // next focusable widget is the row below, the previous the row above.
+        e->accept();
+        focusNextPrevChild(e->key() == Qt::Key_Down);
+        return;
+    default:
+        break;
+    }
+    QWidget::keyPressEvent(e);
 }
 
 void PaneRow::setSelected(bool on)
@@ -133,6 +158,12 @@ void PaneRow::paintEvent(QPaintEvent *)
     if (m_selected) {
         p.setBrush(t.accent);
         p.drawRoundedRect(QRectF(0, BarTop, BarW, BarH), 2.0, 2.0);
+    }
+    // Keyboard focus: a hairline ring in the colour FluentToggle's focused border takes.
+    if (hasFocus()) {
+        p.setPen(QPen(t.accentText, 1.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), RowRadius, RowRadius);
     }
 
     const QFont countFont = Theme::mono(11);

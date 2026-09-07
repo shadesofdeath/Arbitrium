@@ -1,20 +1,34 @@
 #include "debloat.h"
+#include "i18n.h"
+#include "scratch.h"
 #include "winpaths.h"
 
 #include <QDir>
 #include <QFile>
+#include <QFutureWatcher>
+#include <QImage>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
-#include <QStandardPaths>
 #include <QStringList>
+#include <QTimer>
 #include <QXmlStreamReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QtConcurrent/QtConcurrentRun>
+
+#include <algorithm>
 
 namespace {
+
+/// How long the listing may take before it is given up on. Get-AppxProvisionedPackage
+/// is a few seconds on a healthy machine and a minute on a slow one; a PowerShell that is
+/// still silent after this is stuck on something — a broken Appx repository, a module
+/// that will not load — and the page would otherwise say "scanning" for ever with its
+/// Rescan button dimmed.
+constexpr int ScanTimeoutMs = 120 * 1000;
 
 // The only hard-coded package names in this file, and they exist to stop a removal, never
 // to drive the list. These are shared runtimes: they are not applications at all, they are
@@ -97,11 +111,13 @@ QString bestLogoCandidate(const QString &dir, const QString &baseName)
     return chosen.isEmpty() ? QString() : dir + QLatin1Char('/') + chosen;
 }
 
+/// A QImage, not a QPixmap: this is read in the thread pool, and a QPixmap may only be
+/// made on the GUI thread. The conversion happens there, once, when the list lands.
 struct ManifestInfo
 {
     QString displayName;
     QString publisher;
-    QPixmap logo;
+    QImage logo;
 };
 
 /// Reads what the package says about itself. A DisplayName of the form `ms-resource:…` is
@@ -185,64 +201,112 @@ ManifestInfo readManifest(const QString &installLocation)
 
     const QString path = bestLogoCandidate(dir, baseName);
     if (!path.isEmpty())
-        info.logo = QPixmap(path);
+        info.logo = QImage(path);
     return info;
 }
 
-} // namespace
-
-DebloatScanner::DebloatScanner(QObject *parent)
-    : QObject(parent)
+/// One row as the pool hands it back: the app with its logo still an image.
+struct Scanned
 {
+    InstalledApp app;
+    QImage logo;
+};
+
+/// The listing's JSON turned into rows, manifests and logos included. Runs in the thread
+/// pool, and touches nothing but the bytes it was given and the packages' own folders.
+QVector<Scanned> parseListing(const QByteArray &raw)
+{
+    QJsonParseError error{};
+    QJsonDocument doc = QJsonDocument::fromJson(raw, &error);
+    if (error.error != QJsonParseError::NoError) {
+        // A machine whose console codepage defeats the UTF-8 pinning in the script would
+        // otherwise report "nothing installed", which is the one answer that is never true.
+        doc = QJsonDocument::fromJson(QString::fromLocal8Bit(raw).toUtf8(), &error);
+    }
+
+    QJsonArray rows;
+    if (error.error == QJsonParseError::NoError) {
+        if (doc.isArray())
+            rows = doc.array();
+        else if (doc.isObject())
+            rows.append(doc.object());   // a single match does not come back as an array
+    }
+
+    QVector<Scanned> found;
+    QSet<QString> seen;
+
+    for (const QJsonValue &rv : std::as_const(rows)) {
+        const QJsonObject ro = rv.toObject();
+
+        Scanned row;
+        InstalledApp &app = row.app;
+        app.packageName = ro.value(QStringLiteral("Name")).toString();
+        if (app.packageName.isEmpty() || seen.contains(app.packageName))
+            continue;
+        seen.insert(app.packageName);
+
+        app.packageFullName = ro.value(QStringLiteral("PackageFullName")).toString();
+        app.installLocation = ro.value(QStringLiteral("InstallLocation")).toString();
+        app.version = ro.value(QStringLiteral("Version")).toString();
+
+        const QString startName = ro.value(QStringLiteral("StartName")).toString();
+        const QString signature = ro.value(QStringLiteral("SignatureKind")).toString();
+        const bool nonRemovable = ro.value(QStringLiteral("NonRemovable")).toBool();
+
+        const ManifestInfo info = readManifest(app.installLocation);
+        row.logo = info.logo;
+        app.publisher = info.publisher;
+
+        // Best name first: what Windows shows in Start, then what the manifest states
+        // outright, and only then the raw package name.
+        app.displayName = !startName.isEmpty()          ? startName
+                          : !info.displayName.isEmpty() ? info.displayName
+                                                        : app.packageName;
+
+        app.installed = ro.value(QStringLiteral("Installed")).toBool();
+        app.userFacing = !startName.isEmpty();
+        app.systemComponent =
+            nonRemovable
+            || signature.compare(QLatin1String("System"), Qt::CaseInsensitive) == 0;
+        app.removable = !app.systemComponent && !isCritical(app.packageName);
+
+        found.append(row);
+    }
+
+    // Apps first, then background components, then what is only staged; alphabetical
+    // by the name actually on screen within each.
+    std::sort(found.begin(), found.end(), [](const Scanned &a, const Scanned &b) {
+        if (a.app.section() != b.app.section())
+            return a.app.section() < b.app.section();
+        return a.app.displayName.localeAwareCompare(b.app.displayName) < 0;
+    });
+    return found;
 }
 
-void DebloatScanner::start()
+/// The listing script. Provisioned packages are the debloat set: the apps Windows keeps
+/// staged in the image and hands to every account, which is exactly what "preinstalled
+/// bloat" means. Plain Get-AppxPackage is the wrong source — it answers "what is
+/// registered right now", which sweeps in the shell's own system apps and anything the
+/// user installed themselves. This query needs elevation; Arbitrium's manifest already
+/// guarantees it.
+///
+/// Get-AppxPackage is still consulted, but only as a lookup: a provisioned entry carries
+/// no install path (so no logo) and no Start-menu identity, both of which come from the
+/// registered package when there is one.
+///
+/// Get-StartApps is where the human-readable, already-localised names live: a manifest
+/// DisplayName is usually an ms-resource indirection this process cannot resolve, but
+/// Windows has resolved it for its own Start menu. Its AppID for a packaged app is
+/// "<PackageFamilyName>!<AppId>", which is what joins it back to the package list.
+///
+/// Those friendly names are localised, so this output carries Turkish letters, ®, and
+/// whatever else the installed apps are called. PowerShell 5 writes a redirected stream
+/// in the console's OEM codepage unless told otherwise, and those bytes are not valid
+/// UTF-8 — QJsonDocument rejects the whole document and the list silently comes back
+/// empty. Pinning both encodings is what keeps the names readable and the JSON parseable.
+QString listingScript()
 {
-    if (m_process)
-        return;
-
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    QDir().mkpath(dir);
-    const QString scriptPath = dir + QStringLiteral("/debloat_scan.ps1");
-
-    // The same rule actionengine.cpp follows: the absolute path from winpaths.h, never
-    // the bare name. This process is elevated and a bare "powershell.exe" is resolved
-    // through the PATH it inherited from whoever started it. Resolved before the script
-    // is written, so a machine without it fails with nothing left behind.
-    const QString powershell = WinPaths::powershell();
-    if (powershell.isEmpty()) {
-        Q_EMIT finished({});
-        return;
-    }
-
-    QFile script(scriptPath);
-    if (!script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        Q_EMIT finished({});
-        return;
-    }
-    script.write("\xEF\xBB\xBF");
-
-    // Provisioned packages are the debloat set: the apps Windows keeps staged in the image
-    // and hands to every account, which is exactly what "preinstalled bloat" means. Plain
-    // Get-AppxPackage is the wrong source — it answers "what is registered right now",
-    // which sweeps in the shell's own system apps and anything the user installed
-    // themselves. This query needs elevation; Arbitrium's manifest already guarantees it.
-    //
-    // Get-AppxPackage is still consulted, but only as a lookup: a provisioned entry carries
-    // no install path (so no logo) and no Start-menu identity, both of which come from the
-    // registered package when there is one.
-    //
-    // Get-StartApps is where the human-readable, already-localised names live: a manifest
-    // DisplayName is usually an ms-resource indirection this process cannot resolve, but
-    // Windows has resolved it for its own Start menu. Its AppID for a packaged app is
-    // "<PackageFamilyName>!<AppId>", which is what joins it back to the package list.
-    //
-    // Those friendly names are localised, so this output carries Turkish letters, ®, and
-    // whatever else the installed apps are called. PowerShell 5 writes a redirected stream
-    // in the console's OEM codepage unless told otherwise, and those bytes are not valid
-    // UTF-8 — QJsonDocument rejects the whole document and the list silently comes back
-    // empty. Pinning both encodings is what keeps the names readable and the JSON parseable.
-    script.write(
+    return QStringLiteral(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
         "$OutputEncoding = [System.Text.Encoding]::UTF8\n"
         "$start = @{}\n"
@@ -283,14 +347,60 @@ void DebloatScanner::start()
         "  }\n"
         "}\n"
         "ConvertTo-Json -InputObject @($rows) -Compress\n");
-    script.close();
+}
 
+} // namespace
+
+DebloatScanner::DebloatScanner(QObject *parent)
+    : QObject(parent)
+{
+}
+
+void DebloatScanner::start()
+{
+    if (running())
+        return;
+
+    // The same rule actionengine.cpp follows: the absolute path from winpaths.h, never
+    // the bare name. This process is elevated and a bare "powershell.exe" is resolved
+    // through the PATH it inherited from whoever started it. Resolved before the script
+    // is written, so a machine without it fails with nothing left behind.
+    const QString powershell = WinPaths::powershell();
+    if (powershell.isEmpty()) {
+        Q_EMIT finished({});
+        return;
+    }
+
+    // Through Scratch, where only an administrator can swap the file between this write
+    // and the launch below; this process runs whatever is in it as administrator.
+    QString error;
+    m_scriptPath = Scratch::writeScript(QStringLiteral("debloat-scan"), listingScript(), &error);
+    if (m_scriptPath.isEmpty()) {
+        qWarning("debloat: %s", qUtf8Printable(error));
+        Q_EMIT finished({});
+        return;
+    }
+
+    m_timedOut = false;
     m_process = new QProcess(this);
     m_process->setProcessChannelMode(QProcess::SeparateChannels);
     m_process->setProgram(powershell);
     m_process->setArguments({QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"),
                              QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
-                             QStringLiteral("-File"), QDir::toNativeSeparators(scriptPath)});
+                             QStringLiteral("-File"), QDir::toNativeSeparators(m_scriptPath)});
+
+    if (!m_timeout) {
+        m_timeout = new QTimer(this);
+        m_timeout->setSingleShot(true);
+        connect(m_timeout, &QTimer::timeout, this, [this] {
+            if (!m_process)
+                return;
+            // kill() ends in errorOccurred(Crashed) and finished(CrashExit); the flag is
+            // what tells those handlers this was a decision, not an accident.
+            m_timedOut = true;
+            m_process->kill();
+        });
+    }
 
     connect(m_process, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
         // A crashed process emits errorOccurred *and* finished, and the handler below
@@ -300,85 +410,56 @@ void DebloatScanner::start()
         if (!proc)
             return;
         m_process = nullptr;
+        m_timeout->stop();
+        Scratch::discard(m_scriptPath);
+        m_scriptPath.clear();
 
         const QByteArray raw = proc->readAllStandardOutput();
         proc->deleteLater();
 
-        QJsonParseError error{};
-        QJsonDocument doc = QJsonDocument::fromJson(raw, &error);
-        if (error.error != QJsonParseError::NoError) {
-            // A machine whose console codepage defeats the UTF-8 pinning above would other-
-            // wise report "nothing installed", which is the one answer that is never true.
-            doc = QJsonDocument::fromJson(QString::fromLocal8Bit(raw).toUtf8(), &error);
+        if (m_timedOut) {
+            Q_EMIT failed(Locale::tr(QStringLiteral("debloat.notice.timeout")));
+            Q_EMIT finished({});
+            return;
         }
 
-        QJsonArray rows;
-        if (error.error == QJsonParseError::NoError) {
-            if (doc.isArray())
-                rows = doc.array();
-            else if (doc.isObject())
-                rows.append(doc.object());   // a single match does not come back as an array
-        }
+        // The manifests and the PNGs go to the pool: a hundred of each is a visible
+        // pause on the thread that paints. Only the QPixmap conversion waits for this
+        // thread, because that is the one thing here that must be done on it.
+        m_decoding = true;
+        auto *watcher = new QFutureWatcher<QVector<Scanned>>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+            const QVector<Scanned> scanned = watcher->result();
+            watcher->deleteLater();
+            m_decoding = false;
 
-        QVector<InstalledApp> found;
-        QSet<QString> seen;
-
-        for (const QJsonValue &rv : std::as_const(rows)) {
-            const QJsonObject ro = rv.toObject();
-
-            InstalledApp app;
-            app.packageName = ro.value(QStringLiteral("Name")).toString();
-            if (app.packageName.isEmpty() || seen.contains(app.packageName))
-                continue;
-            seen.insert(app.packageName);
-
-            app.packageFullName = ro.value(QStringLiteral("PackageFullName")).toString();
-            app.installLocation = ro.value(QStringLiteral("InstallLocation")).toString();
-            app.version = ro.value(QStringLiteral("Version")).toString();
-
-            const QString startName = ro.value(QStringLiteral("StartName")).toString();
-            const QString signature = ro.value(QStringLiteral("SignatureKind")).toString();
-            const bool nonRemovable = ro.value(QStringLiteral("NonRemovable")).toBool();
-
-            const ManifestInfo info = readManifest(app.installLocation);
-            app.logo = info.logo;
-            app.publisher = info.publisher;
-
-            // Best name first: what Windows shows in Start, then what the manifest states
-            // outright, and only then the raw package name.
-            app.displayName = !startName.isEmpty()          ? startName
-                              : !info.displayName.isEmpty() ? info.displayName
-                                                            : app.packageName;
-
-            app.installed = ro.value(QStringLiteral("Installed")).toBool();
-            app.userFacing = !startName.isEmpty();
-            app.systemComponent =
-                nonRemovable
-                || signature.compare(QLatin1String("System"), Qt::CaseInsensitive) == 0;
-            app.removable = !app.systemComponent && !isCritical(app.packageName);
-
-            found.append(app);
-        }
-
-        // Apps first, then background components, then what is only staged; alphabetical
-        // by the name actually on screen within each.
-        std::sort(found.begin(), found.end(), [](const InstalledApp &a, const InstalledApp &b) {
-            if (a.section() != b.section())
-                return a.section() < b.section();
-            return a.displayName.localeAwareCompare(b.displayName) < 0;
+            QVector<InstalledApp> found;
+            found.reserve(scanned.size());
+            for (const Scanned &row : scanned) {
+                InstalledApp app = row.app;
+                if (!row.logo.isNull())
+                    app.logo = QPixmap::fromImage(row.logo);
+                found.append(app);
+            }
+            Q_EMIT finished(found);
         });
-
-        Q_EMIT finished(found);
+        watcher->setFuture(QtConcurrent::run([raw] { return parseListing(raw); }));
     });
     connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
         QProcess *proc = m_process;
         if (!proc)
             return;
         m_process = nullptr;
+        m_timeout->stop();
+        Scratch::discard(m_scriptPath);
+        m_scriptPath.clear();
         proc->deleteLater();
+        if (m_timedOut)
+            Q_EMIT failed(Locale::tr(QStringLiteral("debloat.notice.timeout")));
         Q_EMIT finished({});
     });
 
+    m_timeout->start(ScanTimeoutMs);
     m_process->start();
 }
 

@@ -1,8 +1,8 @@
 // journalpage.h — what this app has changed on this machine.
 //
-// Every write goes through TweakEngine::journal() first, which records the value that was
-// there, its type, and whether the key itself existed. That file has been accumulating
-// since the first version; this is the screen that finally reads it back.
+// Every write that lands goes through TweakEngine::journal(), which records the value
+// that was there, its type, and whether the key itself existed. That file has been
+// accumulating since the first version; this is the screen that finally reads it back.
 //
 // The point is not history for its own sake. A tweak's own switch can put back what the
 // catalogue thinks the default is; only the journal knows what *this* machine had. So each

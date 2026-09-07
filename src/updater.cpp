@@ -1,4 +1,5 @@
 #include "updater.h"
+#include "ed25519.h"
 #include "i18n.h"
 
 #include <QCoreApplication>
@@ -7,6 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -18,6 +20,7 @@
 #include <QSettings>
 #include <QTemporaryFile>
 #include <QUrl>
+#include <QtConcurrent/QtConcurrentRun>
 
 #ifdef Q_OS_WIN
 #  include <io.h>
@@ -41,6 +44,15 @@ const QString Repo = QStringLiteral("Arbitrium");
 const QString KeyLastCheck = QStringLiteral("app/lastUpdateCheck");
 
 constexpr qint64 OneDaySeconds = 24 * 60 * 60;
+
+/// The most this will download for one executable. The release is held in memory until
+/// its digest matches — see verifyAndPlace() — so without a ceiling the size of the
+/// process was whatever the server chose to send; a Content-Length that lies, a proxy
+/// that answers with something else, or a release asset somebody uploaded by mistake all
+/// arrived in full before anything looked at them. Arbitrium is under forty megabytes;
+/// two hundred is room for every build this repository could plausibly publish and
+/// nothing like room for the machine to run out of memory.
+constexpr qint64 MaxDownloadBytes = 200ll * 1024 * 1024;
 
 /// The one address in the program that is not written into the program.
 ///
@@ -232,9 +244,31 @@ QString Updater::releasesUrl()
 
 int Updater::compareVersions(const QString &a, const QString &b)
 {
-    static const QRegularExpression sep(QStringLiteral("[^0-9]+"));
-    const QStringList lhs = QString(a).remove(QLatin1Char('v')).split(sep, Qt::SkipEmptyParts);
-    const QStringList rhs = QString(b).remove(QLatin1Char('v')).split(sep, Qt::SkipEmptyParts);
+    // "v0.16.0-rc1" → 0, 16, 0. Only a leading 'v' goes, and the string is cut at the
+    // first '-' or '+' before it is split: those introduce the pre-release and build
+    // parts of a semantic version, which are labels rather than components. The old
+    // splitter took "rc1" as a fourth component, so a release candidate of 0.16.0
+    // outranked 0.16.0 itself and a machine on the final release was offered the
+    // candidate as an upgrade; and remove('v') took every 'v' in the string, which was
+    // harmless only because letters were separators anyway.
+    const auto components = [](const QString &version) {
+        static const QRegularExpression sep(QStringLiteral("[^0-9]+"));
+        QString core = version.trimmed();
+        if (core.startsWith(QLatin1Char('v'), Qt::CaseInsensitive))
+            core.remove(0, 1);
+        const int dash = core.indexOf(QLatin1Char('-'));
+        const int plus = core.indexOf(QLatin1Char('+'));
+        int cut = -1;
+        if (dash >= 0 && plus >= 0)
+            cut = qMin(dash, plus);
+        else if (dash >= 0 || plus >= 0)
+            cut = qMax(dash, plus);
+        if (cut >= 0)
+            core.truncate(cut);
+        return core.split(sep, Qt::SkipEmptyParts);
+    };
+    const QStringList lhs = components(a);
+    const QStringList rhs = components(b);
 
     for (int i = 0; i < qMax(lhs.size(), rhs.size()); ++i) {
         const int l = i < lhs.size() ? lhs.at(i).toInt() : 0;
@@ -360,19 +394,22 @@ void Updater::check(bool userInitiated)
         const QString bare = QString(tag).remove(0, tag.startsWith(QLatin1Char('v')) ? 1 : 0);
         m_latest.exeName = QStringLiteral("Arbitrium-v%1-win64.exe").arg(bare);
         const QString sumsName = QStringLiteral("Arbitrium-v%1-win64.sha256").arg(bare);
+        const QString sigName = sumsName + QStringLiteral(".sig");
 
         const QJsonArray assets = release.value(QStringLiteral("assets")).toArray();
         for (const QJsonValue &value : assets) {
             const QJsonObject asset = value.toObject();
             const QString name = asset.value(QStringLiteral("name")).toString();
-            if (name != m_latest.exeName && name != sumsName)
+            if (name != m_latest.exeName && name != sumsName && name != sigName)
                 continue;
             const QUrl url =
                 trustedAssetUrl(asset.value(QStringLiteral("browser_download_url")).toString());
             if (name == m_latest.exeName)
                 m_latest.exe = url;
-            else
+            else if (name == sumsName)
                 m_latest.sums = url;
+            else
+                m_latest.sig = url;
         }
 
         const bool newer = compareVersions(tag, QCoreApplication::applicationVersion()) > 0;
@@ -423,8 +460,9 @@ bool Updater::sweepPreviousInstall()
 {
     bool clean = true;
     // The one that normally exists: the binary this process replaced last time. It cannot
-    // go while the process running from it is still alive, which is why the first attempt
-    // right after a self-update usually fails and MainWindow tries once more.
+    // go while the process running from it is still alive — which is the case in the old
+    // process's own aboutToQuit, right after it started the new one — so the attempt that
+    // lands is the new build's, at its first clean exit. See the header.
     if (QFile::exists(leftoverPath()))
         clean = QFile::remove(leftoverPath()) && clean;
     // And the download staging file, which only exists if the machine lost power between
@@ -442,6 +480,7 @@ void Updater::install(const Release &release)
         return;
     m_installing = true;
     m_cancelled = false;
+    ++m_installGeneration;
     m_sums.clear();
     m_target = release;
 
@@ -471,9 +510,12 @@ void Updater::cancelInstall()
     // on" from "I am a transfer that was cancelled or superseded". See fetchSums().
     m_transfer = nullptr;
     m_installing = false;
-    // Nothing to undo. Everything up to verification lives in memory — see
-    // verifyAndPlace() — so a cancel at any point before the file is written leaves the
-    // folder exactly as it was, which is the whole reason it is arranged that way.
+    // Whatever is hashing or writing on a pool thread right now finishes on its own and
+    // then sees the generation has moved on. Nothing else to undo: everything up to
+    // verification lives in memory — see verifyAndPlace() — so a cancel before the file
+    // is written leaves the folder exactly as it was, and a cancel that lands while it is
+    // being written is answered by writeStaged()'s continuation, which deletes it.
+    ++m_installGeneration;
 }
 
 void Updater::failInstall(const QString &message)
@@ -520,6 +562,55 @@ void Updater::fetchSums()
         // bytes, and a release whose sums file is missing cannot be verified, so finding
         // that out now costs one round trip instead of a fifteen-megabyte download.
         m_sums = reply->readAll();
+        if (ReleaseKey::present())
+            fetchSig();
+        else
+            fetchExe();
+    });
+}
+
+void Updater::fetchSig()
+{
+    // installable() already refused a release with no .sig once a key is compiled in, so
+    // an empty URL here is a programming error rather than a release to describe.
+    if (m_target.sig.isEmpty()) {
+        failInstall(Locale::tr(QStringLiteral("update.fail.unsigned")));
+        return;
+    }
+
+    QNetworkRequest request(m_target.sig);
+    prepare(request, 30000);
+
+    QNetworkReply *reply = m_network->get(request);
+    m_transfer = reply;
+    const RefusedHost refused = gateRedirects(reply);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, refused] {
+        reply->deleteLater();
+        if (reply != m_transfer)   // identity first, then the flags — see fetchSums()
+            return;
+        m_transfer = nullptr;
+        if (m_cancelled)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            if (!refused->isEmpty())
+                failInstall(Locale::tr(QStringLiteral("update.fail.redirect")).arg(*refused));
+            else
+                failInstall(Locale::tr(QStringLiteral("update.fail.download")).arg(reply->errorString()));
+            return;
+        }
+
+        // The asset is the base64 of the 64 raw signature bytes over the sums file exactly
+        // as published — no framing, no newline of its own — which is what the workflow
+        // writes with `openssl pkeyutl -sign -rawin` and `base64 -w0`. Anything that does
+        // not decode to 64 bytes is not a signature that failed, it is no signature.
+        const QByteArray signature = QByteArray::fromBase64(reply->readAll().trimmed());
+        if (!Ed25519::verify(m_sums, signature, ReleaseKey::publicKey())) {
+            // Refused before the executable is even asked for: a sums file the key
+            // holder did not publish is not one worth comparing anything against, and
+            // the fifteen megabytes it would have vouched for never leave GitHub.
+            failInstall(Locale::tr(QStringLiteral("update.fail.signature")));
+            return;
+        }
         fetchExe();
     });
 }
@@ -532,12 +623,25 @@ void Updater::fetchExe()
     QNetworkReply *reply = m_network->get(request);
     m_transfer = reply;
     const RefusedHost refused = gateRedirects(reply);
+    // Set by the progress handler when the transfer is stopped for its size, and read by
+    // the finished handler for the same reason RefusedHost exists: abort() reports as
+    // OperationCanceledError, and this refusal must not be described as the user's Cancel.
+    auto oversized = std::make_shared<bool>(false);
     connect(reply, &QNetworkReply::downloadProgress, this,
-            [this, reply](qint64 received, qint64 total) {
-                if (reply == m_transfer)
-                    Q_EMIT progress(received, total);
+            [this, reply, oversized](qint64 received, qint64 total) {
+                if (reply != m_transfer)
+                    return;
+                // Both figures, because either alone is enough: a Content-Length over the
+                // ceiling is refused before the bytes arrive, and a body that keeps coming
+                // past it — chunked, or a header that lied — is refused the moment it does.
+                if (received > MaxDownloadBytes || total > MaxDownloadBytes) {
+                    *oversized = true;
+                    reply->abort();
+                    return;
+                }
+                Q_EMIT progress(received, total);
             });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, refused] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, refused, oversized] {
         reply->deleteLater();
         if (reply != m_transfer)   // cancelled or superseded — see fetchSums()
             return;
@@ -547,12 +651,30 @@ void Updater::fetchExe()
         if (reply->error() != QNetworkReply::NoError) {
             if (!refused->isEmpty())
                 failInstall(Locale::tr(QStringLiteral("update.fail.redirect")).arg(*refused));
+            else if (*oversized)
+                failInstall(Locale::tr(QStringLiteral("update.fail.tooLarge"))
+                                .arg(MaxDownloadBytes / (1024 * 1024)));
             else
                 failInstall(Locale::tr(QStringLiteral("update.fail.download")).arg(reply->errorString()));
             return;
         }
         verifyAndPlace(reply->readAll());
     });
+}
+
+void Updater::runOffThread(std::function<QString()> work,
+                           std::function<void(const QString &)> then)
+{
+    // Parented to this, so an Updater destroyed with a step in flight takes the watcher
+    // with it and the continuation is simply never called. The pool thread finishes its
+    // work regardless, which is what one wants of a write that has started.
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this,
+            [watcher, then = std::move(then)] {
+                watcher->deleteLater();
+                then(watcher->result());
+            });
+    watcher->setFuture(QtConcurrent::run(std::move(work)));
 }
 
 /// What the SHA-256 comparison below is worth, said plainly, because overstating it would
@@ -564,13 +686,20 @@ void Updater::fetchExe()
 /// asset. That is enough to know the executable about to replace this one is the file
 /// GitHub is serving under this tag.
 ///
-/// It proves nothing about who built that file. The sums asset is uploaded to the same
-/// release, by the same account, through the same button as the executable: anyone able
-/// to replace one is able to replace the other in the same motion, and the pair would
-/// still agree. The release workflow says the same thing in the comment over the step
-/// that writes it.
+/// On its own it proves nothing about who built that file. The sums asset is uploaded to
+/// the same release, by the same account, through the same button as the executable:
+/// anyone able to replace one is able to replace the other in the same motion, and the
+/// pair would still agree. The release workflow says the same thing in the comment over
+/// the step that writes it.
 ///
-/// The thing that does establish provenance is the build attestation GitHub publishes
+/// What changes that is the signature fetchSig() checked before this point, when a
+/// release key is compiled in (src/releasekey.h): the sums file is then one the holder of
+/// a key that never touches GitHub published, so a digest match here means the bytes are
+/// the ones that person released — and neither a leaked token nor a proxy with a root on
+/// this machine can produce a sums file this program would have believed. Without a key
+/// the check below is integrity only, and the offer says so.
+///
+/// The thing that also establishes provenance is the build attestation GitHub publishes
 /// alongside the release — a Sigstore bundle binding each digest to this repository, the
 /// commit and the workflow run that produced it. Verifying one in-process is deliberately
 /// not attempted here: it means a Fulcio certificate chain, a Rekor inclusion proof and a
@@ -587,28 +716,48 @@ void Updater::verifyAndPlace(const QByteArray &payload)
     Q_EMIT stageChanged(Stage::Verify);
 
     const QByteArray expected = digestFor(m_sums, m_target.exeName);
-    const QByteArray actual =
-        QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex();
-    if (expected.isEmpty() || expected != actual) {
-        // Two different refusals, answered with one sentence on purpose. Either the sums
-        // asset carries no line for this file at all — a release built by a workflow that
-        // did not publish one, or published one listing only the .zip — or it carries a
-        // line and the bytes do not match it. "update.fail.verify" is worded to be true of
-        // both ("could not be verified against the digest this release published", not
-        // "does not match it"), because a message that claimed a mismatch where none was
-        // published would be describing something that did not happen, and the user's next
-        // move is the same either way: do not trust this download, go to the release page.
-        //
-        // The payload is a local that is about to go out of scope, so refusing here means
-        // the bytes are dropped without ever having touched the disk. Nothing to clean up
-        // and nothing that could be run by accident afterwards.
-        failInstall(Locale::tr(QStringLiteral("update.fail.verify")));
-        return;
-    }
 
+    // The digest is taken on a pool thread. Hashing thirty megabytes is a noticeable
+    // fraction of a second, and it used to run on the GUI thread while the dialog was
+    // showing "Doğrulanıyor" — a heading that did not paint until the work it named was
+    // over. The payload is implicitly shared, so the lambda's copy costs nothing and keeps
+    // the bytes alive for as long as the hash needs them.
+    const int generation = m_installGeneration;
+    runOffThread(
+        [payload] {
+            return QString::fromLatin1(
+                QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex());
+        },
+        [this, generation, expected, payload](const QString &actual) {
+            if (generation != m_installGeneration)   // cancelled or superseded meanwhile
+                return;
+            if (expected.isEmpty() || expected != actual.toLatin1()) {
+                // Two different refusals, answered with one sentence on purpose. Either
+                // the sums asset carries no line for this file at all — a release built
+                // by a workflow that did not publish one, or published one listing only
+                // the .zip — or it carries a line and the bytes do not match it.
+                // "update.fail.verify" is worded to be true of both ("could not be
+                // verified against the digest this release published", not "does not
+                // match it"), because a message that claimed a mismatch where none was
+                // published would be describing something that did not happen, and the
+                // user's next move is the same either way: do not trust this download,
+                // go to the release page.
+                //
+                // The payload is a capture that is about to go out of scope, so refusing
+                // here means the bytes are dropped without ever having touched the disk.
+                // Nothing to clean up and nothing that could be run by accident
+                // afterwards.
+                failInstall(Locale::tr(QStringLiteral("update.fail.verify")));
+                return;
+            }
+            writeStaged(payload);
+        });
+}
+
+void Updater::writeStaged(const QByteArray &payload)
+{
     Q_EMIT stageChanged(Stage::Install);
 
-    const QString current = QCoreApplication::applicationFilePath();
     const QString staged = stagedPath();
     const QString leftover = leftoverPath();
 
@@ -625,29 +774,56 @@ void Updater::verifyAndPlace(const QByteArray &payload)
         return;
     }
 
-    QFile out(staged);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        failInstall(Locale::tr(QStringLiteral("update.fail.install"))
-                        .arg(joinReason(staged, out.errorString())));
-        return;
-    }
-    // Written, handed to Windows, and then actually on the disk — in that order, and the
-    // third one is not optional: the rename below is only reversible while the bytes it
-    // renames over are real. See flushToDiskOrReason().
-    const bool stored = out.write(payload) == payload.size() && out.flush();
-    const QString writeError = stored ? flushToDiskOrReason(out) : out.errorString();
-    out.close();
-    if (!stored || !writeError.isEmpty()) {
-        QFile::remove(staged);
-        failInstall(Locale::tr(QStringLiteral("update.fail.install"))
-                        .arg(joinReason(staged, writeError)));
-        return;
-    }
+    // The write and the flush go to a pool thread too. FlushFileBuffers in particular
+    // blocks for as long as the disk takes to commit thirty megabytes, which on a laptop
+    // drive is long enough for Windows to fade the dialog and offer to close it.
+    const int generation = m_installGeneration;
+    runOffThread(
+        [payload, staged]() -> QString {
+            QFile out(staged);
+            if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                return joinReason(staged, out.errorString());
+            // Written, handed to Windows, and then actually on the disk — in that order,
+            // and the third one is not optional: the rename that follows is only
+            // reversible while the bytes it renames over are real. See
+            // flushToDiskOrReason().
+            const bool stored = out.write(payload) == payload.size() && out.flush();
+            const QString writeError = stored ? flushToDiskOrReason(out) : out.errorString();
+            out.close();
+            if (!stored || !writeError.isEmpty()) {
+                QFile::remove(staged);
+                return joinReason(staged, writeError);
+            }
+            return {};
+        },
+        [this, generation, staged](const QString &reason) {
+            if (generation != m_installGeneration) {
+                // Cancelled while the bytes were going down. They are verified and
+                // complete, but nobody asked for them any more, and the promise the
+                // cancel button makes is a folder exactly as it was. Left alone only if
+                // another install has started since, because that one owns the name now.
+                if (!m_installing)
+                    QFile::remove(staged);
+                return;
+            }
+            if (!reason.isEmpty()) {
+                failInstall(Locale::tr(QStringLiteral("update.fail.install")).arg(reason));
+                return;
+            }
+            swapAndStart();
+        });
+}
+
+void Updater::swapAndStart()
+{
+    const QString current = QCoreApplication::applicationFilePath();
+    const QString staged = stagedPath();
+    const QString leftover = leftoverPath();
 
     // Windows will not let a running executable be overwritten, but it will let it be
     // renamed: the process keeps its image through the rename, and the path it used to
     // occupy comes free. That is the whole trick this feature turns on.
-    why = renameOrReason(current, leftover);
+    QString why = renameOrReason(current, leftover);
     if (!why.isEmpty()) {
         QFile::remove(staged);
         failInstall(Locale::tr(QStringLiteral("update.fail.install")).arg(why));

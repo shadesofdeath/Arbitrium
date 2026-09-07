@@ -12,8 +12,10 @@
 // section headers and rows as the rest of the app, so it reads as part of it.
 //
 // The launch itself is native and lives in src/trustedinstaller.*; this file is only the
-// screen. When the app is not elevated the whole page is dimmed and says why, because a
-// standard token cannot reach TrustedInstaller no matter how the launch is phrased.
+// screen. A launch runs off the GUI thread — the service can take fifteen seconds to come
+// up — with every launch button dimmed until the result lands. When the app is not
+// elevated the whole page is dimmed and says why, because a standard token cannot reach
+// TrustedInstaller no matter how the launch is phrased.
 
 #pragma once
 
@@ -26,6 +28,8 @@ class SettingRow;
 class QLabel;
 class QLineEdit;
 class QVBoxLayout;
+
+namespace TrustedInstaller { struct Result; }
 
 class TiLauncherPage : public QWidget
 {
@@ -50,14 +54,19 @@ private:
         QString arguments;
     };
 
-    /// Runs one target through TrustedInstaller::launch and reports the outcome on \a row
-    /// (when given) and the status bar. \a resolved receives the file that was started.
-    bool launch(const QString &program, const QString &arguments, SettingRow *row,
-                QString *resolved = nullptr);
+    /// Resolves and starts one target off the GUI thread, reporting on \a row (when given)
+    /// and the status bar as it goes: the resolved path before the service is started,
+    /// the outcome after. \a rememberIt adds a successful launch to the recent rows.
+    void launch(const QString &program, const QString &arguments, SettingRow *row,
+                bool rememberIt = false);
+    void finishLaunch(const TrustedInstaller::Result &result, const QString &program,
+                      const QString &arguments, SettingRow *row, bool rememberIt);
     void launchFromField();
     void browse();
     void applyInputStyle();
     void refreshAvailability();
+    /// Dims or lights every launch button: available, and nothing in flight.
+    void refreshControls();
     void retranslate();
     void remember(const QString &program, const QString &arguments);
     void rebuildRecent();
@@ -89,8 +98,10 @@ private:
     QVBoxLayout *m_recentLayout = nullptr;
     PillButton *m_recentClear = nullptr;
     QVector<SettingRow *> m_recentRows;
+    QVector<PillButton *> m_recentButtons;
     QVector<Recent> m_recent;
     SectionHeader *m_quickHeader = nullptr;
     QVector<Quick> m_quick;
     bool m_available = true;
+    bool m_launching = false;   ///< one launch at a time; the buttons say so
 };

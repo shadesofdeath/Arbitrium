@@ -71,6 +71,11 @@ ActionPage::ActionPage(QWidget *parent)
     connect(Locale::notifier(), &Locale::Notifier::languageChanged, this, &ActionPage::retranslate);
 }
 
+bool ActionPage::busy() const
+{
+    return m_engine->running();
+}
+
 void ActionPage::retranslate()
 {
     const QVector<ActionSection> &sections = ActionCatalog::instance().sections();

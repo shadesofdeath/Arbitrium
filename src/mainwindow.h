@@ -24,6 +24,8 @@
 #include <QDateTime>
 #include <QVector>
 
+#include <functional>
+
 class AboutPage;
 class AppsPage;
 class AppState;
@@ -34,6 +36,7 @@ class DebloatPage;
 class GodModePage;
 class OverviewPage;
 class QStackedWidget;
+class QTimer;
 class Sidebar;
 class SmoothScrollArea;
 class StatusBar;
@@ -79,6 +82,13 @@ protected:
     // WindowStateChange whose resize lands before the state has settled.
     void resizeEvent(QResizeEvent *e) override;
     void changeEvent(QEvent *e) override;
+    /// Asks before closing over a run that would be cut short — a winget install, a
+    /// DISM job, a removal script, a clean, an apply.
+    void closeEvent(QCloseEvent *e) override;
+
+    // The chrome's maximise button, for the native hit-test — see framelesswindow.h.
+    QRect maximizeButtonRect() const override;
+    void setMaximizeButtonHovered(bool hovered) override;
 
 private:
     void buildUi();
@@ -91,6 +101,10 @@ private:
     /// A few seconds of text in the shell's status line, whichever shell it is.
     void showNotice(const QString &text);
     void syncOverlayGeometry();
+    /// Puts the debounced search text into the state and rebuilds the view.
+    void applyQuery();
+    /// A page is in the middle of changing the machine.
+    bool anyPageBusy() const;
     void wire();
     void refreshView();       ///< header + list + stack page
     void refreshCounters();   ///< pending-driven labels and tiles
@@ -135,10 +149,18 @@ private:
     TweakPage *m_tweaks = nullptr;
     ApplyOverlay *m_applyOverlay = nullptr;
 
-    bool m_alphabetical = false;
+    /// The search box's text waits here for a quarter of a second of quiet before it
+    /// reaches the state: every keystroke used to rebuild the matching rows at once.
+    QTimer *m_searchDebounce = nullptr;
+    QString m_queuedQuery;
 
     /// An update offer is on screen or about to be. A modal dialog runs its own event
     /// loop, so a launch-time check that completes while the user is reading the offer
     /// would otherwise stack a second one on top of the first.
     bool m_offering = false;
+    /// An offer that arrived while the apply overlay was up — a write running, or its
+    /// result card with the Explorer restart on it — and waits for it to go.
+    std::function<void()> m_deferredOffer;
+    /// The close question is on screen; a second close request meanwhile is dropped.
+    bool m_closing = false;
 };

@@ -14,6 +14,45 @@
 
 class SegmentedControl;
 
+/// The alphabetical-order glyph at the end of the header row. A widget rather than a
+/// rectangle the header hit-tests itself, for the reason FluentSortToggle is one: so it
+/// can take Tab focus and be pressed from the keyboard like the filter beside it — the
+/// glyph was the one control in the classic chrome a keyboard could not reach. Unfocused
+/// it paints what the header painted before, the 13px glyph and nothing around it; the
+/// margin it keeps around the glyph exists for the focus ring alone.
+class SortToggle : public QWidget
+{
+    Q_OBJECT
+
+public:
+    explicit SortToggle(QWidget *parent = nullptr);
+
+    bool isActive() const { return m_active; }
+    /// Puts the toggle where the state says, without toggled() firing.
+    void setActive(bool on);
+
+    QSize sizeHint() const override;
+
+Q_SIGNALS:
+    void toggled(bool active);
+
+protected:
+    void paintEvent(QPaintEvent *) override;
+    void enterEvent(QEnterEvent *) override;
+    void leaveEvent(QEvent *) override;
+    void mousePressEvent(QMouseEvent *) override;
+    void mouseReleaseEvent(QMouseEvent *) override;
+    /// Space and Return flip the sort; the toggle takes Tab focus for that.
+    void keyPressEvent(QKeyEvent *) override;
+
+private:
+    void flip();
+
+    bool m_active = false;
+    bool m_hovered = false;
+    bool m_pressed = false;
+};
+
 class ContentHeader : public QWidget
 {
     Q_OBJECT
@@ -26,6 +65,11 @@ public:
     void setPendingLabel(const QString &label);   ///< "3 bekliyor"; empty hides it
     void setControlsVisible(bool visible);
 
+    /// The controls put where the state says, without either signal below firing: the
+    /// chrome calls these to follow AppState, and AppState is where the signals end up.
+    void setFilterIndex(int index);
+    void setSortActive(bool alphabetical);
+
     QSize sizeHint() const override;
 
 Q_SIGNALS:
@@ -35,24 +79,19 @@ Q_SIGNALS:
 protected:
     void paintEvent(QPaintEvent *) override;
     void resizeEvent(QResizeEvent *) override;
-    void mouseMoveEvent(QMouseEvent *) override;
-    void mouseReleaseEvent(QMouseEvent *) override;
-    void leaveEvent(QEvent *) override;
 
 private:
-    /// Puts the filter control where it belongs. Called from resizeEvent and from every
-    /// path that can change its width — the control is placed by hand rather than by a
-    /// layout, so nothing else moves it.
+    /// Puts the filter control and the sort toggle where they belong. Called from
+    /// resizeEvent and from every path that can change the filter's width — the two are
+    /// placed by hand rather than by a layout, so nothing else moves them.
     void layoutFilter();
 
-    QRectF sortRect() const;
     qreal contentHeight() const;
 
     QString m_title;
     QString m_subtitle;
     QString m_pending;
     bool m_controlsVisible = true;
-    bool m_sortActive = false;
-    bool m_sortHovered = false;
     SegmentedControl *m_filter = nullptr;
+    SortToggle *m_sort = nullptr;
 };

@@ -30,11 +30,32 @@ TweakPage::TweakPage(AppState *state, QWidget *parent)
     outer->addStretch(1);
     m_layout = outer;
 
+    // The rows are built from displayName() and the sections from displayTitle(), both
+    // fixed at build time, so a list built in one language must not be kept in another.
+    connect(Locale::notifier(), &Locale::Notifier::languageChanged, this,
+            [this] { m_signature.clear(); });
+
     setSections({});
 }
 
 void TweakPage::setSections(const QVector<Section> &sections, const QString &emptyMessage)
 {
+    // Skipped when nothing would come out different. A search keystroke that narrows
+    // "priv" to "priva" usually keeps the same rows; rebuilding the ~700 of them anyway
+    // was most of what made typing stutter. The signature is ordered, so a sort toggle
+    // that reorders the same ids still rebuilds.
+    QString signature = Theme::fluent() ? QStringLiteral("fluent\n") : QStringLiteral("classic\n");
+    signature += emptyMessage + QLatin1Char('\n');
+    for (const Section &s : sections) {
+        signature += s.title + QLatin1Char('\x1f') + s.titleKey + QLatin1Char('\x1f')
+                     + s.categoryId + QLatin1Char('\n');
+        for (const Tweak &t : s.tweaks)
+            signature += t.id + QLatin1Char('\n');
+    }
+    if (m_body && signature == m_signature)
+        return;
+    m_signature = signature;
+
     // The whole list is swapped out as one widget: rebuilding in place would mean
     // deleting rows that can still be inside their own event handling.
     if (m_body) {

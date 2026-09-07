@@ -22,10 +22,16 @@ class SmoothScrollArea : public QScrollArea
 public:
     explicit SmoothScrollArea(QWidget *parent = nullptr);
 
+    /// QScrollArea::setWidget, then the widget's background switched off again — the
+    /// base turns it on, and every page here paints on the card behind it. Hides the
+    /// base's non-virtual method; every caller holds a SmoothScrollArea.
+    void setWidget(QWidget *widget);
+
     void scrollToTop();
 
 private Q_SLOTS:
-    /// The scrollbar skin is a stylesheet, so it has to be rebuilt when the palette changes.
+    /// The scrollbar skin is a stylesheet, so it has to be rebuilt when the palette
+    /// changes. Set on the two bars, never on the area — see the .cpp.
     void applyStyle();
 
 protected:

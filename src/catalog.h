@@ -42,10 +42,24 @@ struct TweakOption
     /// stays in that language for the rest of the session.
     QString labelKey;
 
+    /// Set beside a bare-number \a label by a range tweak: the i18n key of the unit its
+    /// positions are measured in ("unit.gün"). Kept apart from the label and joined at
+    /// draw time, so "30 gün" reads "30 days" in English — the generator used to bake the
+    /// catalogue's Turkish unit into the label string, and every slider showed it in all
+    /// ten languages. tools/check-data.py requires the key for every unit the catalogue uses.
+    QString unitKey;
+
+    /// What putting the tweak at this position costs, in the two words Tweak::risk uses.
+    /// Set on the positions of a choice whose price depends on where it is put: "Tamamen
+    /// kapalı" on the update row is not recommended, while "Varsayılan" on the same row
+    /// costs nothing, and a word on the whole row said otherwise about it. Empty for the
+    /// ordinary position. Read through Tweak::riskAt(), which folds in the row's own word.
+    QString risk;
+
     /// The label in the interface language. Keyed by the Turkish text rather than by
     /// position: the same word ("Varsayılan", "Asla") recurs across unrelated tweaks, and
     /// one entry per distinct word is both fewer keys and a consistent translation.
-    /// Numeric labels from a range tweak ("8", "64 MB") pass straight through.
+    /// A range position composes its number with the translated unit — see \a unitKey.
     QString displayLabel() const;
 };
 
@@ -66,6 +80,7 @@ struct LiveDescription
     QString stateKey;      ///< i18n key for a trailing state word, e.g. "svc.running"
     QString note;          ///< a warning, shown behind the "dikkat:" prefix…
     QString noteKey;       ///< …or its i18n key, which is what the service rows use
+    int noteArg = 0;       ///< the %1 of noteKey, for the one note that takes a number
 
     /// The assembled sentence, in the interface language.
     QString text() const;
@@ -116,6 +131,12 @@ struct Tweak
     // description, so the price is read before the benefit rather than found in the
     // second sentence of a line that has been elided.
     QString risk;
+
+    /// The price of position \a option: the row's own \a risk when it has one, and that
+    /// position's TweakOption::risk otherwise. The row's word covers every position, so
+    /// it wins where both are set. Empty when neither says anything, and for an index
+    /// the row does not have.
+    QString riskAt(int option) const;
 
     QString tooltip;                ///< long text that does not belong on a one-line row
 

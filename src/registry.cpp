@@ -51,13 +51,28 @@ QString describe(LONG status)
 
 #endif // Q_OS_WIN
 
-QByteArray parseBinary(const QString &data)
+/// Comma-separated hex to bytes. \a ok, when given, comes back false for a token that is
+/// not a byte — "zz", "1ff", an empty field between two commas is skipped rather than
+/// counted. Without \a ok a bad token reads as 0x00, which is fine for canonicalBinary()
+/// comparing two spellings and not fine for write() putting bytes into the registry.
+QByteArray parseBinary(const QString &data, bool *ok = nullptr)
 {
     QByteArray bytes;
+    if (ok)
+        *ok = true;
     const QStringList parts = data.split(QLatin1Char(','), Qt::SkipEmptyParts);
     bytes.reserve(parts.size());
-    for (const QString &part : parts)
-        bytes.append(char(part.trimmed().toUShort(nullptr, 16)));
+    for (const QString &part : parts) {
+        bool tokenOk = false;
+        const ushort v = part.trimmed().toUShort(&tokenOk, 16);
+        if (!tokenOk || v > 0xFF) {
+            if (ok)
+                *ok = false;
+            bytes.append(char(0));
+            continue;
+        }
+        bytes.append(char(v));
+    }
     return bytes;
 }
 
@@ -169,6 +184,7 @@ Value read(Hive hive, const QString &path, const QString &name)
         return out;
 
     out.exists = true;
+    out.nativeType = type;
     switch (type) {
     // Nothing stops a value being written with the wrong width for its type, and a
     // REG_DWORD carrying two bytes would be read four bytes past the buffer. A value
@@ -221,12 +237,40 @@ Value read(Hive hive, const QString &path, const QString &name)
 }
 
 bool write(Hive hive, const QString &path, const QString &name,
-           const QString &type, const QString &data, QString *error)
+           const QString &type, const QString &data, QString *error, quint32 nativeType)
 {
 #ifdef Q_OS_WIN
     HKEY root = nativeHive(hive);
     if (!root) {
         if (error) *error = Locale::tr(QStringLiteral("err.badHive"));
+        return false;
+    }
+
+    // The data is checked against the type before the key is created, so a bad line
+    // refuses cleanly instead of leaving an empty key behind. A type that is not one of
+    // the six is refused outright: this used to fall through to REG_SZ, which turned a
+    // journal line with a garbled type into a string written where a number had been.
+    const QString upper = type.toUpper();
+    const bool known = upper == QLatin1String("DWORD") || upper == QLatin1String("QWORD")
+                       || upper == QLatin1String("BINARY") || upper == QLatin1String("MULTI_SZ")
+                       || upper == QLatin1String("EXPAND_SZ") || upper == QLatin1String("SZ");
+    if (!known) {
+        if (error) *error = Locale::tr(QStringLiteral("err.badType"));
+        return false;
+    }
+
+    bool dataOk = true;
+    DWORD dword = 0;
+    quint64 qword = 0;
+    QByteArray blob;
+    if (upper == QLatin1String("DWORD"))
+        dword = data.toUInt(&dataOk);
+    else if (upper == QLatin1String("QWORD"))
+        qword = data.toULongLong(&dataOk);
+    else if (upper == QLatin1String("BINARY"))
+        blob = parseBinary(data, &dataOk);
+    if (!dataOk) {
+        if (error) *error = Locale::tr(QStringLiteral("err.badData"));
         return false;
     }
 
@@ -239,19 +283,17 @@ bool write(Hive hive, const QString &path, const QString &name,
         return false;
     }
 
-    const QString upper = type.toUpper();
     if (upper == QLatin1String("DWORD")) {
-        const DWORD v = data.toUInt();
         status = RegSetValueExW(key, wide(name), 0, REG_DWORD,
-                                reinterpret_cast<const BYTE *>(&v), sizeof(v));
+                                reinterpret_cast<const BYTE *>(&dword), sizeof(dword));
     } else if (upper == QLatin1String("QWORD")) {
-        const quint64 v = data.toULongLong();
         status = RegSetValueExW(key, wide(name), 0, REG_QWORD,
-                                reinterpret_cast<const BYTE *>(&v), sizeof(v));
+                                reinterpret_cast<const BYTE *>(&qword), sizeof(qword));
     } else if (upper == QLatin1String("BINARY")) {
-        const QByteArray bytes = parseBinary(data);
-        status = RegSetValueExW(key, wide(name), 0, REG_BINARY,
-                                reinterpret_cast<const BYTE *>(bytes.constData()), DWORD(bytes.size()));
+        // Under the type read() saw when the caller passed one along — see Value::nativeType.
+        const DWORD kind = nativeType ? DWORD(nativeType) : REG_BINARY;
+        status = RegSetValueExW(key, wide(name), 0, kind,
+                                reinterpret_cast<const BYTE *>(blob.constData()), DWORD(blob.size()));
     } else if (upper == QLatin1String("MULTI_SZ")) {
         // A MULTI_SZ is several strings, each null-terminated, with a second null closing
         // the list. Writing one as REG_SZ — which is what the fall-through below used to
@@ -291,6 +333,7 @@ bool write(Hive hive, const QString &path, const QString &name,
     return true;
 #else
     Q_UNUSED(hive); Q_UNUSED(path); Q_UNUSED(name); Q_UNUSED(type); Q_UNUSED(data);
+    Q_UNUSED(nativeType);
     if (error) *error = Locale::tr(QStringLiteral("err.windowsOnly"));
     return false;
 #endif
@@ -399,9 +442,15 @@ bool removeKey(Hive hive, const QString &path, QString *error)
         return false;
     }
 
-    // Refuse to delete a hive root: a catalogue typo must not be able to ask for it.
+    // Refuse a hive root or anything one step below it: a catalogue typo must not be able
+    // to ask for either. The floor is two components because that is where the catalogue's
+    // shallowest DELETE_KEY targets sit — the five `HKCR\.ext\ShellNew` keys — and the
+    // self-test's own `Software\Arbitrium\SelfTest` is one deeper. Everything the app
+    // deletes whole passes; `HKCR\.bat` on its own, or `Software`, does not.
+    constexpr int MinDepth = 2;
     const QString trimmed = path.trimmed();
-    if (trimmed.isEmpty() || trimmed == QLatin1String("\\")) {
+    const int depth = int(trimmed.split(QLatin1Char('\\'), Qt::SkipEmptyParts).size());
+    if (depth < MinDepth) {
         if (error) *error = Locale::tr(QStringLiteral("err.noRootDelete"));
         return false;
     }

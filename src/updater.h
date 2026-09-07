@@ -22,8 +22,10 @@
 //     nothing running in the background.
 //   * Nothing is installed. No installer, no service, no scheduled task, not one registry
 //     key. The folder ends up holding the same executable at the same path with newer
-//     bytes in it. The displaced copy gets one fixed file name that the next start
-//     deletes — one name, so a folder can never fill up with old copies.
+//     bytes in it. The displaced copy gets one fixed file name that the new build deletes
+//     the first time it exits cleanly — one name, so a folder can never fill up with old
+//     copies, and not before a clean exit, so a build that crashes on start leaves its
+//     predecessor where the user can find it.
 //   * Every URL is checked before it is used and every redirect before it is followed.
 //     The repository is pinned in repository(); an asset published anywhere else is not
 //     fetched, and a redirect out of GitHub is refused rather than followed.
@@ -45,11 +47,14 @@
 
 #pragma once
 
+#include "releasekey.h"
+
 #include <QByteArray>
 #include <QObject>
 #include <QString>
 #include <QUrl>
 
+#include <functional>
 #include <memory>
 
 class QNetworkAccessManager;
@@ -73,11 +78,18 @@ public:
         QString exeName;    ///< "Arbitrium-v0.10.1-win64.exe" — also the sums line to match
         QUrl exe;
         QUrl sums;
+        QUrl sig;           ///< the Ed25519 signature over the sums file, when published
 
-        /// True when both assets are present under the pinned repository. A release that
-        /// is only source, or whose assets are named something else, is not one this can
-        /// install, and saying so before the offer is cheaper than failing at the end.
-        bool installable() const { return !exe.isEmpty() && !sums.isEmpty(); }
+        /// True when every asset this build needs is present under the pinned repository:
+        /// the executable, its sums, and — once a release key is compiled in — the
+        /// signature over those sums. A release that is only source, or whose assets are
+        /// named something else, or that was published unsigned after signing began, is
+        /// not one this can install, and saying so before the offer is cheaper than
+        /// failing at the end.
+        bool installable() const
+        {
+            return !exe.isEmpty() && !sums.isEmpty() && (!ReleaseKey::present() || !sig.isEmpty());
+        }
     };
 
     /// Which part of the update is running. The dialog shows this, and a failure names
@@ -110,7 +122,10 @@ public:
     /// gets opened eight times in an afternoon still asks GitHub once.
     static bool launchCheckDue();
 
-    /// Compares two "1.2.3" style versions. Returns >0 when \a a is newer than \a b.
+    /// Compares two "1.2.3" style versions. Returns >0 when \a a is newer than \a b. A
+    /// leading 'v' is ignored, and so is everything from the first '-' or '+' on: the
+    /// pre-release and build parts of a semantic version are not numeric components, so
+    /// "v0.16.0-rc1" compares equal to "0.16.0" rather than above it.
     static int compareVersions(const QString &a, const QString &b);
 
     // --- the folder this program lives in -----------------------------------------
@@ -133,8 +148,16 @@ public:
     static bool installFolderWritable(QString *error = nullptr);
 
     /// Deletes what a previous update left behind. Returns false when something is still
-    /// there — normally because the process being replaced has not finished exiting yet,
-    /// which is why MainWindow tries this twice.
+    /// there.
+    ///
+    /// Run when the application is about to quit, not when it starts — main() connects it
+    /// to QCoreApplication::aboutToQuit. The .old file is the only copy of the previous
+    /// version, and the first start of a new build is exactly the moment it has not yet
+    /// proved it can run: deleting the rollback there meant a build that crashed on its
+    /// first paint took the working one with it. A clean exit is the proof. In the process
+    /// that has just been replaced, the same call finds its own running image under the
+    /// .old name and fails to delete it, which is expected and harmless; the new build
+    /// sweeps it the first time it exits.
     static bool sweepPreviousInstall();
 
     // --- installing ----------------------------------------------------------------
@@ -174,8 +197,27 @@ private:
     using RefusedHost = std::shared_ptr<QString>;
 
     void fetchSums();
+    /// Between the sums and the executable, and only when a release key is compiled in:
+    /// fetches the .sig asset and verifies it over the sums bytes, so the digest the
+    /// download is about to be compared against is one the key holder published.
+    void fetchSig();
     void fetchExe();
+
+    /// The three steps after the download, each picking up where the last one's worker
+    /// left off: hash the bytes (off the GUI thread), write and flush them next to the
+    /// executable (off the GUI thread), then rename and start (on it — those are
+    /// millisecond metadata operations, and the rollback ordering between them has to be
+    /// synchronous).
     void verifyAndPlace(const QByteArray &payload);
+    void writeStaged(const QByteArray &payload);
+    void swapAndStart();
+
+    /// Runs \a work on a pool thread and hands what it returns to \a then on this
+    /// object's thread. \a then must check m_installGeneration before acting: the
+    /// install it was started for may have been cancelled or replaced in the meantime.
+    void runOffThread(std::function<QString()> work,
+                      std::function<void(const QString &)> then);
+
     void failInstall(const QString &message);
     [[nodiscard]] RefusedHost gateRedirects(QNetworkReply *reply);
     void prepare(QNetworkRequest &request, int timeoutMs) const;
@@ -190,4 +232,10 @@ private:
     QByteArray m_sums;
     bool m_installing = false;
     bool m_cancelled = false;
+
+    /// Bumped by install() and cancelInstall(). The off-thread steps capture it when they
+    /// start and compare on return, which is the same identity test the network handlers
+    /// make against m_transfer: a result that comes back for an install nobody is waiting
+    /// on any more is dropped rather than acted on.
+    int m_installGeneration = 0;
 };

@@ -1,5 +1,6 @@
 #include "services.h"
 #include "i18n.h"
+#include "registry.h"
 
 #include <QCollator>
 #include <QHash>
@@ -87,6 +88,12 @@ const char *const CoreServices[] = {
     "CoreMessagingRegistrar", "SystemEventsBroker",
     "TrustedInstaller", "msiserver",            // servicing and installers
     "ShellHWDetection", "Themes", "AudioEndpointBuilder",
+    "sppsvc", "ClipSVC", "LicenseManager",      // activation and Store licensing
+    "EventSystem", "SENS",                      // COM+ events; logon/network notifications
+    "KeyIso",                                   // CNG key isolation: certificates, sign-in
+    "Wcmsvc", "NlaSvc",                         // connection manager, network awareness
+    "TimeBrokerSvc",                            // background tasks' timer broker
+    "StorSvc",                                  // storage service: external media, Storage Sense
 };
 
 /// Services you may well want to disable, each of which has something that stops working
@@ -127,7 +134,34 @@ const char *const RiskyServices[] = {
     "seclogon",
     "Themes",
     "FontCache",
+    "TermService",
+    "SessionEnv",
+    "W32Time",
+    "NgcSvc",
+    "TokenBroker",
+    "VaultSvc",
+    "RasMan",
+    "IKEEXT",
+    "WinHttpAutoProxySvc",
+    "camsvc",
+    "DsmSvc",
+    "NcbService",
 };
+
+/// Windows' own words for an error code, or the hex code when it has none.
+QString win32Message(DWORD code)
+{
+    LPWSTR buffer = nullptr;
+    const DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM
+                                       | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                   nullptr, code, 0, reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
+    QString message = (n && buffer) ? QString::fromWCharArray(buffer, int(n)).trimmed() : QString();
+    if (buffer)
+        LocalFree(buffer);
+    if (message.isEmpty())
+        message = QStringLiteral("0x%1").arg(code, 8, 16, QLatin1Char('0'));
+    return QStringLiteral("%1 (%2)").arg(message).arg(code);
+}
 
 QStringList multiString(HKEY key, const wchar_t *name)
 {
@@ -257,25 +291,50 @@ QVector<Info> enumerate()
     // --- which are running --------------------------------------------------
     QSet<QString> running;
     if (SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE)) {
+        // Sized by a first call, then read — and read again for as long as the SCM answers
+        // ERROR_MORE_DATA, which it does when a service started between the sizing call
+        // and the read. Each pass hands back the entries that fitted and moves the resume
+        // handle past them, so nothing is read twice; `needed` is then the size of what is
+        // left. Bounded, because a list that grows faster than it can be read is not one
+        // this needs to be exact about.
         DWORD needed = 0;
         DWORD count = 0;
         DWORD resume = 0;
         EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE,
                               nullptr, 0, &needed, &count, &resume, nullptr);
-        if (needed > 0) {
-            QByteArray buffer(int(needed), Qt::Uninitialized);
-            resume = 0;
-            if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE,
-                                      reinterpret_cast<LPBYTE>(buffer.data()), needed,
-                                      &needed, &count, &resume, nullptr)) {
+        QByteArray buffer(int(qMax<DWORD>(needed, 4096)), Qt::Uninitialized);
+        resume = 0;
+        for (int pass = 0; pass < 8; ++pass) {
+            const BOOL ok = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
+                                                  SERVICE_ACTIVE,
+                                                  reinterpret_cast<LPBYTE>(buffer.data()),
+                                                  DWORD(buffer.size()), &needed, &count,
+                                                  &resume, nullptr);
+            const DWORD status = ok ? DWORD(ERROR_SUCCESS) : GetLastError();
+            if (ok || status == ERROR_MORE_DATA) {
                 const auto *entries =
                     reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW *>(buffer.constData());
                 for (DWORD i = 0; i < count; ++i)
                     running.insert(QString::fromWCharArray(entries[i].lpServiceName).toLower());
             }
+            if (ok || status != ERROR_MORE_DATA)
+                break;
+            buffer.resize(int(qMax<DWORD>(needed, DWORD(buffer.size()) * 2)));
         }
         CloseServiceHandle(scm);
     }
+
+    // --- who leans on whom ---------------------------------------------------
+    //
+    // The reverse of DependOnService: how many services name this one as something they
+    // cannot start without. The seed and its closure catch what the *system* needs; this
+    // catches what the rest of the machine needs, and a service three or more others hang
+    // off is worth a word on the row even when nobody thought to list it above. Counted
+    // over the Win32 services in the list — drivers do not depend on services.
+    QHash<QString, int> dependents;
+    for (auto it = dependencies.constBegin(); it != dependencies.constEnd(); ++it)
+        for (const QString &needed : it.value())
+            ++dependents[needed.toLower()];
 
     // The consequence is looked up, not stored: it used to be a Turkish literal in the
     // table above, copied verbatim into the row and shown untranslated in the other nine
@@ -294,6 +353,15 @@ QVector<Info> enumerate()
         if (locked.contains(id)) {
             info.locked = true;
             info.lockReason = Locale::tr(QStringLiteral("svc.lockReason"));
+        } else if (info.riskNoteKey.isEmpty()) {
+            // A generic note with the count in it: "N services depend on this one". The
+            // hand-written sentence above wins when there is one, because it says *what*
+            // stops rather than how many things do.
+            const int n = dependents.value(id);
+            if (n >= 3) {
+                info.riskNoteKey = QStringLiteral("svc.risk.dependents");
+                info.riskNoteArg = n;
+            }
         }
     }
 
@@ -306,6 +374,82 @@ QVector<Info> enumerate()
 #endif
 
     return services;
+}
+
+bool syncStartType(const QString &key, QString *error)
+{
+#ifdef Q_OS_WIN
+    const QString path = QStringLiteral("SYSTEM\\CurrentControlSet\\Services\\") + key;
+    const Registry::Value start = Registry::read(Registry::Hive::HKLM, path, QStringLiteral("Start"));
+    if (!start.exists || start.type != QLatin1String("DWORD"))
+        return true;   // nothing written to push
+
+    // Only the three positions this list offers. 0 and 1 are a driver's boot and system
+    // starts, which the SCM does not take through ChangeServiceConfig for a driver and
+    // which no row here ever writes; anything else is a value this app did not put there.
+    bool numeric = false;
+    const uint value = start.data.toUInt(&numeric);
+    DWORD startType = SERVICE_NO_CHANGE;
+    if (numeric) {
+        switch (value) {
+        case 2: startType = SERVICE_AUTO_START; break;
+        case 3: startType = SERVICE_DEMAND_START; break;
+        case 4: startType = SERVICE_DISABLED; break;
+        default: break;
+        }
+    }
+    if (startType == SERVICE_NO_CHANGE)
+        return true;
+
+    // Delayed only means anything with automatic; the SCM ignores the flag otherwise,
+    // and writing it back as false for manual and disabled keeps the registry value in
+    // step with what the catalogue wrote for those two positions.
+    const Registry::Value delayedValue =
+        Registry::read(Registry::Hive::HKLM, path, QStringLiteral("DelayedAutostart"));
+    const bool delayed = value == 2 && delayedValue.exists && delayedValue.data.toUInt() != 0;
+
+    const auto fail = [error](const char *step, DWORD code) {
+        if (error)
+            *error = QStringLiteral("%1: %2").arg(QLatin1String(step), win32Message(code));
+        return false;
+    };
+
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm)
+        return fail("OpenSCManager", GetLastError());
+
+    SC_HANDLE service = OpenServiceW(scm, wide(key), SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG);
+    if (!service) {
+        const DWORD code = GetLastError();
+        CloseServiceHandle(scm);
+        return fail("OpenService", code);
+    }
+
+    // SERVICE_NO_CHANGE for everything but the start type: the binary path, the account,
+    // the dependencies and the display name are the service's own business.
+    const char *step = "ChangeServiceConfig";
+    bool ok = ChangeServiceConfigW(service, SERVICE_NO_CHANGE, startType, SERVICE_NO_CHANGE,
+                                   nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)
+              != FALSE;
+    DWORD code = ok ? DWORD(ERROR_SUCCESS) : GetLastError();
+    if (ok) {
+        SERVICE_DELAYED_AUTO_START_INFO info{};
+        info.fDelayedAutostart = delayed ? TRUE : FALSE;
+        ok = ChangeServiceConfig2W(service, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &info) != FALSE;
+        if (!ok) {
+            code = GetLastError();
+            step = "ChangeServiceConfig2";
+        }
+    }
+
+    CloseServiceHandle(service);
+    CloseServiceHandle(scm);
+    return ok ? true : fail(step, code);
+#else
+    Q_UNUSED(key);
+    Q_UNUSED(error);
+    return true;
+#endif
 }
 
 } // namespace Services

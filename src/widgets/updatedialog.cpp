@@ -3,6 +3,7 @@
 #include "buttons.h"
 #include "../css.h"
 #include "../i18n.h"
+#include "../releasekey.h"
 #include "../theme.h"
 
 #include <QCoreApplication>
@@ -33,6 +34,16 @@ void say(QWidget *parent, const QString &text, const QString &informative,
 {
     Dialog::inform(parent, text, informative,
                    Locale::tr(QStringLiteral("apply.close")), details);
+}
+
+/// The sentence about what the verification proves, which depends on the build: with a
+/// release key compiled in, the sums file is checked against a signature and the offer
+/// may say so; without one, the digest is integrity only and the offer must not claim
+/// more than that.
+QString proofKey()
+{
+    return ReleaseKey::present() ? QStringLiteral("update.proof.signed")
+                                 : QStringLiteral("update.proof");
 }
 
 } // namespace
@@ -80,7 +91,7 @@ void UpdateDialog::offer(Updater *updater, const Updater::Release &release, QWid
         parent, title,
         Locale::tr(QStringLiteral("update.offer.body"))
                 .arg(QCoreApplication::applicationVersion())
-            + QStringLiteral("\n\n") + Locale::tr(QStringLiteral("update.proof")),
+            + QStringLiteral("\n\n") + Locale::tr(proofKey()),
         Locale::tr(QStringLiteral("update.offer.go")),
         Locale::tr(QStringLiteral("mw.elevate.later")),
         details);
@@ -175,7 +186,7 @@ void UpdateDialog::setStage(Updater::Stage stage)
         // From here on the meta line carries the sentence about what the digest proves,
         // which is the same one the offer showed in full. Elided to the card, so the
         // tooltip keeps the whole of it reachable.
-        m_meta = Locale::tr(QStringLiteral("update.proof"));
+        m_meta = Locale::tr(proofKey());
         setToolTip(m_meta);
         m_fraction = 1.0;
         m_counter.clear();

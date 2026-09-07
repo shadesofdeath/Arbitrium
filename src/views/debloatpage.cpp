@@ -95,6 +95,10 @@ DebloatPage::DebloatPage(QWidget *parent)
                 rebuild(apps);
                 Q_EMIT scanFinished();
             });
+    // A scan that timed out or could not start says so where the other notices go; the
+    // empty finished() that follows it puts the buttons back.
+    connect(m_scanner, &DebloatScanner::failed, this,
+            [this](const QString &message) { Q_EMIT notice(message); });
 
     connect(m_engine, &ActionEngine::started, this, [this](const QString &) {
         for (const QString &id : std::as_const(m_pendingIds))
@@ -154,6 +158,11 @@ DebloatPage::DebloatPage(QWidget *parent)
     connect(Locale::notifier(), &Locale::Notifier::languageChanged, this, &DebloatPage::retranslate);
 
     rescan();
+}
+
+bool DebloatPage::busy() const
+{
+    return m_engine->running();
 }
 
 void DebloatPage::rescan()

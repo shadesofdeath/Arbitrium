@@ -1,5 +1,38 @@
 {
  "version": 11,
+ "renamed": {
+  "wu-WPFToggleBatteryPercentage": "wu-wpf-toggle-battery-percentage",
+  "wu-WPFToggleBingSearch": "wu-wpf-toggle-bing-search",
+  "wu-WPFToggleDarkMode": "wu-wpf-toggle-dark-mode",
+  "wu-WPFToggleDetailedBSoD": "wu-wpf-toggle-detailed-bsod",
+  "wu-WPFToggleHiddenFiles": "wu-wpf-toggle-hidden-files",
+  "wu-WPFToggleMouseAcceleration": "wu-wpf-toggle-mouse-acceleration",
+  "wu-WPFToggleNewOutlook": "wu-wpf-toggle-new-outlook",
+  "wu-WPFToggleNumLock": "wu-wpf-toggle-num-lock",
+  "wu-WPFToggleS3Sleep": "wu-wpf-toggle-s3-sleep",
+  "wu-WPFToggleScrollbars": "wu-wpf-toggle-scrollbars",
+  "wu-WPFToggleStartMenuRecommendations": "wu-wpf-toggle-start-menu-recommendations",
+  "wu-WPFToggleStickyKeys": "wu-wpf-toggle-sticky-keys",
+  "wu-WPFToggleTaskView": "wu-wpf-toggle-task-view",
+  "wu-WPFToggleTaskbarAlignment": "wu-wpf-toggle-taskbar-alignment",
+  "wu-WPFToggleTaskbarSearch": "wu-wpf-toggle-taskbar-search",
+  "wu-WPFToggleVerboseLogon": "wu-wpf-toggle-verbose-logon",
+  "wu-WPFToggleWindowSnapping": "wu-wpf-toggle-window-snapping",
+  "wu-WPFTweaksBraveDebloat": "wu-wpf-tweaks-brave-debloat",
+  "wu-WPFTweaksConsumerFeatures": "wu-wpf-tweaks-consumer-features",
+  "wu-WPFTweaksDisableBGapps": "wu-wpf-tweaks-disable-bgapps",
+  "wu-WPFTweaksDisableLockscreen": "wu-wpf-tweaks-disable-lockscreen",
+  "wu-WPFTweaksDisableNotifications": "wu-wpf-tweaks-disable-notifications",
+  "wu-WPFTweaksDisableWarningForUnsignedRdp": "wu-wpf-tweaks-disable-warning-for-unsigned-rdp",
+  "wu-WPFTweaksEdgeDebloat": "wu-wpf-tweaks-edge-debloat",
+  "wu-WPFTweaksEndTaskOnTaskbar": "wu-wpf-tweaks-end-task-on-taskbar",
+  "wu-WPFTweaksHiber": "wu-wpf-tweaks-hiber",
+  "wu-WPFTweaksPowershell7Tele": "wu-wpf-tweaks-powershell7-tele",
+  "wu-WPFTweaksPreventDeviceMetadataFromNetwork": "wu-wpf-tweaks-prevent-device-metadata-from-network",
+  "wu-WPFTweaksRevertStartMenu": "wu-wpf-tweaks-revert-start-menu",
+  "wu-WPFTweaksUTC": "wu-wpf-tweaks-utc",
+  "wu-WPFTweaksWPBT": "wu-wpf-tweaks-wpbt"
+ },
  "categories": [
   {
    "id": "ov",
@@ -938,7 +971,7 @@
      "title": "Arayüz ve görünüm · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFToggleDarkMode",
+       "id": "wu-wpf-toggle-dark-mode",
        "name": "Koyu tema",
        "desc": "Windows arayüzü ve uygulamalar için koyu temayı açar.",
        "reg": [
@@ -963,7 +996,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFToggleBatteryPercentage",
+       "id": "wu-wpf-toggle-battery-percentage",
        "name": "Pil yüzdesi göstergesi",
        "desc": "Sistem tepsisindeki pil simgesinin yanında yüzde değerini açar.",
        "reg": [
@@ -980,7 +1013,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFToggleScrollbars",
+       "id": "wu-wpf-toggle-scrollbars",
        "name": "Kaydırma çubukları",
        "desc": "Kaydırma çubuklarının kullanılmadığında gizlenmesini kapatır.",
        "reg": [
@@ -997,7 +1030,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFTweaksEndTaskOnTaskbar",
+       "id": "wu-wpf-tweaks-end-task-on-taskbar",
        "name": "Görev çubuğunda görevi sonlandır",
        "desc": "Görev çubuğu sağ tık menüsünde görevi sonlandırma seçeneğini açar.",
        "reg": [
@@ -1014,7 +1047,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFTweaksDisableNotifications",
+       "id": "wu-wpf-tweaks-disable-notifications",
        "name": "Bildirimler ve takvim",
        "desc": "Tüm bildirimleri ve saat yanındaki takvim panelini devre dışı bırakır.",
        "reg": [
@@ -1039,7 +1072,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFToggleMouseAcceleration",
+       "id": "wu-wpf-toggle-mouse-acceleration",
        "name": "Fare ivmelenmesi",
        "desc": "İmleç hızını hareket hızına göre değiştiren fare ivmesini açar.",
        "reg": [
@@ -1072,7 +1105,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFToggleStickyKeys",
+       "id": "wu-wpf-toggle-sticky-keys",
        "name": "Yapışkan tuşlar",
        "desc": "Shift tuşuna arka arkaya basınca çıkan yapışkan tuşları açar.",
        "reg": [
@@ -1094,7 +1127,7 @@
      "title": "Sistem davranışı · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFTweaksUTC",
+       "id": "wu-wpf-tweaks-utc",
        "name": "Donanım saatini UTC yapma",
        "desc": "Donanım saatini UTC olarak okuyup Linux ile saat farkını kaldırır.",
        "reg": [
@@ -1102,7 +1135,7 @@
          "hive": "HKLM",
          "path": "SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation",
          "value": "RealTimeIsUniversal",
-         "type": "QWORD",
+         "type": "DWORD",
          "on": "1",
          "off": "0"
         }
@@ -1111,7 +1144,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFToggleS3Sleep",
+       "id": "wu-wpf-toggle-s3-sleep",
        "name": "S3 uyku modu",
        "desc": "Modern Beklemeyi kapatıp klasik S3 uyku modunu açar.",
        "reg": [
@@ -1125,10 +1158,11 @@
         }
        ],
        "applied": false,
-       "on": false
+       "on": false,
+       "risk": "unsafe"
       },
       {
-       "id": "wu-WPFTweaksDisableBGapps",
+       "id": "wu-wpf-tweaks-disable-bgapps",
        "name": "Arka plan uygulamaları",
        "desc": "Mağaza uygulamalarının arka planda çalışmasını durdurur.",
        "reg": [
@@ -1146,7 +1180,7 @@
        "risk": "cost"
       },
       {
-       "id": "wu-WPFToggleDetailedBSoD",
+       "id": "wu-wpf-toggle-detailed-bsod",
        "name": "Ayrıntılı mavi ekran",
        "desc": "Mavi ekranda teknik ayrıntıları açar ve üzgün yüz simgesini kaldırır.",
        "reg": [
@@ -1176,7 +1210,7 @@
      "title": "Güvenlik ve kurulum · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFTweaksWPBT",
+       "id": "wu-wpf-tweaks-wpbt",
        "name": "WPBT üretici yazılımı",
        "desc": "Üreticinin önyüklemede yazılım çalıştırmasını sağlayan WPBT'yi kapatır.",
        "reg": [
@@ -1190,10 +1224,11 @@
         }
        ],
        "applied": false,
-       "on": false
+       "on": false,
+       "risk": "unsafe"
       },
       {
-       "id": "wu-WPFTweaksPreventDeviceMetadataFromNetwork",
+       "id": "wu-wpf-tweaks-prevent-device-metadata-from-network",
        "name": "Cihaz eşlik uygulamaları",
        "desc": "Cihaz takıldığında ek uygulama ve reklam kurulmasını engeller.",
        "reg": [
@@ -1210,7 +1245,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFTweaksDisableWarningForUnsignedRdp",
+       "id": "wu-wpf-tweaks-disable-warning-for-unsigned-rdp",
        "name": "İmzasız RDP uyarıları",
        "desc": "İmzasız RDP dosyaları açılırken çıkan güvenlik uyarılarını gizler.",
        "reg": [
@@ -1323,7 +1358,7 @@
      "title": "Uygulamalar · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFTweaksEdgeDebloat",
+       "id": "wu-wpf-tweaks-edge-debloat",
        "name": "Microsoft Edge sadeleştirme",
        "desc": "Edge'deki önerileri, alışveriş araçlarını ve telemetri gönderimini kapatır.",
        "reg": [
@@ -1468,7 +1503,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFTweaksBraveDebloat",
+       "id": "wu-wpf-tweaks-brave-debloat",
        "name": "Brave tarayıcı sadeleştirme",
        "desc": "Brave'deki Ödüller, Leo yapay zekâ, cüzdan, VPN ve telemetriyi kapatır.",
        "reg": [
@@ -1573,7 +1608,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFToggleNewOutlook",
+       "id": "wu-wpf-toggle-new-outlook",
        "name": "Yeni Outlook sürümü",
        "desc": "Yeni Outlook sürümünü açar, zorunlu otomatik geçişi engeller.",
        "reg": [
@@ -1641,7 +1676,8 @@
         }
        ],
        "applied": false,
-       "on": false
+       "on": false,
+       "risk": "unsafe"
       },
       {
        "id": "gt-pchealthcheck",
@@ -2314,7 +2350,8 @@
          "data": [
           "DELETE",
           "1"
-         ]
+         ],
+         "risk": "unsafe"
         }
        ],
        "default": 0,
@@ -2785,24 +2822,6 @@
        ],
        "applied": false,
        "on": false
-      },
-      {
-       "id": "upd-task-xbox",
-       "name": "Xbox oyun kaydetme görevi",
-       "desc": "Xbox Live oyun kaydetme hizmetini ve zamanlanmış görevini durdurur. Xbox uygulaması ve Game Pass oyunları bulut kaydını kaybeder.",
-       "reg": [
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\XblGameSave",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "3"
-        }
-       ],
-       "applied": false,
-       "on": false,
-       "risk": "cost"
       }
      ]
     },
@@ -2880,23 +2899,6 @@
         }
        ],
        "default": 4,
-       "applied": false,
-       "on": false
-      },
-      {
-       "id": "upd-diagtrack",
-       "name": "Bağlı Kullanıcı Deneyimleri ve Telemetri",
-       "desc": "DiagTrack hizmetini devre dışı bırakır — telemetri verisini toplayıp gönderen ana hizmet. Bazı Ayarlar sayfaları ve Geri Bildirim Merkezi bu hizmete bağlıdır.",
-       "reg": [
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\DiagTrack",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "2"
-        }
-       ],
        "applied": false,
        "on": false
       },
@@ -4180,7 +4182,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFTweaksPowershell7Tele",
+       "id": "wu-wpf-tweaks-powershell7-tele",
        "name": "PowerShell 7 telemetrisi",
        "desc": "POWERSHELL_TELEMETRY_OPTOUT makine ortam değişkenini yazarak PowerShell 7'nin (Windows PowerShell 5.1 değil) Microsoft'a kullanım verisi göndermesini kapatır. Yeni açılan süreçlerin görmesi için oturumu kapatıp açmak gerekir; PowerShell 7 kurulu değilse hiçbir şey yapmaz.",
        "reg": [
@@ -5539,7 +5541,8 @@
         }
        ],
        "applied": false,
-       "on": false
+       "on": false,
+       "risk": "unsafe"
       },
       {
        "id": "priv-02-4013",
@@ -5582,7 +5585,7 @@
      "title": "Öneriler ve reklamlar · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFTweaksConsumerFeatures",
+       "id": "wu-wpf-tweaks-consumer-features",
        "name": "Otomatik uygulama önerileri",
        "desc": "Microsoft'un otomatik uygulama yüklemelerini ve mağaza önerilerini engeller.",
        "reg": [
@@ -5749,45 +5752,6 @@
          "type": "DWORD",
          "on": "1",
          "off": "DELETE"
-        }
-       ],
-       "applied": false,
-       "on": false
-      }
-     ]
-    },
-    {
-     "title": "Üretici telemetrisi · GTweak",
-     "tweaks": [
-      {
-       "id": "gt-nvidia-telemetry",
-       "name": "NVIDIA telemetrisi",
-       "desc": "NVIDIA sürücüsünün sistem ve kullanım verisi toplayıp gönderen NvTelemetryContainer hizmetini devre dışı bırakır. Yalnız NVIDIA ekran kartı varsa anlamlıdır.",
-       "reg": [
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\NvTelemetryContainer",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "2"
-        }
-       ],
-       "applied": false,
-       "on": false
-      },
-      {
-       "id": "gt-intel-telemetry",
-       "name": "Intel telemetrisi",
-       "desc": "Intel'in arka planda veri toplayıp ileten Telemetry hizmetini devre dışı bırakır. Yalnız ilgili Intel bileşeni varsa anlamlıdır.",
-       "reg": [
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\Telemetry",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "2"
         }
        ],
        "applied": false,
@@ -8077,7 +8041,8 @@
         },
         {
          "label": "Kapalı",
-         "data": "Off"
+         "data": "Off",
+         "risk": "unsafe"
         }
        ],
        "default": 0,
@@ -8214,14 +8179,6 @@
          "type": "DWORD",
          "on": "1",
          "off": "0"
-        },
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Control\\Lsa",
-         "value": "RestrictAnonymousSAM",
-         "type": "DWORD",
-         "on": "1",
-         "off": "1"
         }
        ],
        "applied": false,
@@ -8260,40 +8217,6 @@
        ],
        "applied": false,
        "on": false
-      },
-      {
-       "id": "sec-remote-registry",
-       "name": "Uzaktan kayıt defteri erişimi",
-       "desc": "Ağ üzerinden bu makinenin kayıt defterine bağlanılmasını kapatır.",
-       "reg": [
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\RemoteRegistry",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "3"
-        }
-       ],
-       "applied": false,
-       "on": false
-      },
-      {
-       "id": "sec-rdp-nla",
-       "name": "RDP ağ düzeyi kimlik doğrulama",
-       "desc": "Uzak masaüstü bağlantısında kimlik doğrulamayı oturum açılmadan önceye alır. Çok eski RDP istemcileri bağlanamaz.",
-       "reg": [
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
-         "value": "UserAuthentication",
-         "type": "DWORD",
-         "on": "1",
-         "off": "0"
-        }
-       ],
-       "applied": false,
-       "on": false
       }
      ]
     },
@@ -8321,7 +8244,7 @@
       {
        "id": "sec-smb-signing",
        "name": "SMB imzalama zorunluluğu",
-       "desc": "Dosya paylaşım trafiğinin imzalanmasını zorunlu kılar; ortadaki adam saldırılarını engeller. Yoğun kopyalamada verim biraz düşer.",
+       "desc": "Dosya paylaşım trafiğinin imzalanmasını zorunlu kılar; ortadaki adam saldırılarını engeller. Yoğun kopyalamada verim biraz düşer. Windows 11 24H2 imzalamayı zaten varsayılan olarak zorunlu kılar; orada bu satır bir şey değiştirmez.",
        "reg": [
         {
          "hive": "HKLM",
@@ -8348,14 +8271,6 @@
          "type": "DWORD",
          "on": "1",
          "off": "DELETE"
-        },
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\WinHttpAutoProxySvc",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "3"
         }
        ],
        "applied": false,
@@ -8471,7 +8386,8 @@
         },
         {
          "label": "Kapalı",
-         "data": "0"
+         "data": "0",
+         "risk": "unsafe"
         }
        ],
        "default": 0,
@@ -9764,48 +9680,6 @@
        "on": false
       },
       {
-       "id": "net-network-discovery",
-       "name": "Ağ bulma",
-       "desc": "Bu makinenin ağdaki diğer cihazlara görünmesini ve onları listelemesini kapatır.",
-       "reg": [
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\FDResPub",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "3"
-        },
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\fdPHost",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "3"
-        }
-       ],
-       "applied": false,
-       "on": false
-      },
-      {
-       "id": "net-ics",
-       "name": "İnternet bağlantısı paylaşımı",
-       "desc": "Bu makinenin bağlantısını başka cihazlarla paylaşan hizmeti kapatır.",
-       "reg": [
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\SharedAccess",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "3"
-        }
-       ],
-       "applied": false,
-       "on": false
-      },
-      {
        "id": "net-tcp-timedwait",
        "name": "TCP TIME_WAIT süresi",
        "desc": "Kapanan bir bağlantının portunun kaç saniye bekletileceği. Çok bağlantı açan sunucularda düşürmek port tükenmesini önler.",
@@ -10406,7 +10280,7 @@
      "title": "Oturum açma · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFTweaksDisableLockscreen",
+       "id": "wu-wpf-tweaks-disable-lockscreen",
        "name": "Kilit ekranı",
        "desc": "Açılışta ve uyanışta gösterilen kilit ekranını devre dışı bırakır.",
        "reg": [
@@ -10423,7 +10297,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFToggleVerboseLogon",
+       "id": "wu-wpf-toggle-verbose-logon",
        "name": "Ayrıntılı oturum mesajları",
        "desc": "Açılış ve kapanış sırasında ayrıntılı durum mesajlarını açar.",
        "reg": [
@@ -10445,7 +10319,7 @@
      "title": "Klavye · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFToggleNumLock",
+       "id": "wu-wpf-toggle-num-lock",
        "name": "Açılışta Num Lock",
        "desc": "Oturum açma ekranı dahil açılışta Num Lock tuşunu açar.",
        "reg": [
@@ -11520,7 +11394,7 @@
      "title": "Başlat menüsü · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFTweaksRevertStartMenu",
+       "id": "wu-wpf-tweaks-revert-start-menu",
        "name": "Başlat menüsü eski düzeni",
        "desc": "24H2/25H2'ye dağıtılan yeni Başlat menüsü düzeni yerine eskisini geri getirir. Bir özellik bayrağı geçersiz kılmasıdır: Microsoft bayrağı kaldırdıkça etkisini yitirir ve yeni derlemelerde çalışmayabilir. Yeniden başlatma gerekir.",
        "reg": [
@@ -11538,7 +11412,7 @@
        "minBuild": 26100
       },
       {
-       "id": "wu-WPFToggleStartMenuRecommendations",
+       "id": "wu-wpf-toggle-start-menu-recommendations",
        "name": "Başlat menüsü önerileri",
        "desc": "Başlat menüsündeki Önerilenler bölümünü ilke ile gizler. Kapalıyken ilke tümüyle kaldırılır.",
        "reg": [
@@ -11572,7 +11446,7 @@
        "minBuild": 22621
       },
       {
-       "id": "wu-WPFToggleBingSearch",
+       "id": "wu-wpf-toggle-bing-search",
        "name": "Aramada Bing sonuçları",
        "desc": "Windows aramasında Bing web sonuçlarının gösterimini açar.",
        "reg": [
@@ -11594,7 +11468,7 @@
      "title": "Görev çubuğu · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFToggleTaskbarAlignment",
+       "id": "wu-wpf-toggle-taskbar-alignment",
        "name": "Görev çubuğu ortalı simgeler",
        "desc": "Görev çubuğundaki simgelerin ortalanmış yerleşimini açar.",
        "reg": [
@@ -11612,7 +11486,7 @@
        "minBuild": 22000
       },
       {
-       "id": "wu-WPFToggleTaskbarSearch",
+       "id": "wu-wpf-toggle-taskbar-search",
        "name": "Görev çubuğu arama simgesi",
        "desc": "Görev çubuğundaki arama düğmesinin görünümünü açar.",
        "reg": [
@@ -11629,7 +11503,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFToggleTaskView",
+       "id": "wu-wpf-toggle-task-view",
        "name": "Görev görünümü simgesi",
        "desc": "Görev çubuğundaki görev görünümü düğmesini geri getirir.",
        "reg": [
@@ -11770,7 +11644,7 @@
      "title": "Dosya ve pencere · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFToggleHiddenFiles",
+       "id": "wu-wpf-toggle-hidden-files",
        "name": "Gizli dosyaları göster",
        "desc": "Dosya Gezgini'nde gizli dosya ve klasörlerin görünümünü açar.",
        "reg": [
@@ -11787,7 +11661,7 @@
        "on": false
       },
       {
-       "id": "wu-WPFToggleWindowSnapping",
+       "id": "wu-wpf-toggle-window-snapping",
        "name": "Pencere yapıştırma",
        "desc": "Pencereleri kenarlara sürüklerken hizalayan yapıştırmayı açar.",
        "reg": [
@@ -13308,7 +13182,7 @@
      "title": "Güç ve bellek · WinUtil",
      "tweaks": [
       {
-       "id": "wu-WPFTweaksHiber",
+       "id": "wu-wpf-tweaks-hiber",
        "name": "Hazırda beklet seçeneğini gizle",
        "desc": "Güç menüsündeki Hazırda beklet girdisini gizler. Hazırda bekletmenin kendisini kapatmak için Güç yönetimi'ndeki 'Hazırda bekletme dosyası' satırını kullanın.",
        "reg": [
@@ -13553,23 +13427,6 @@
        "applied": false,
        "on": false,
        "risk": "cost"
-      },
-      {
-       "id": "perf-superfetch",
-       "name": "SysMain (SuperFetch)",
-       "desc": "Sık kullandığınız uygulamaları önceden belleğe alan hizmeti kapatır. SSD'li makinelerde kazancı küçüktür, disk etkinliğini gözle görülür azaltır.",
-       "reg": [
-        {
-         "hive": "HKLM",
-         "path": "SYSTEM\\CurrentControlSet\\Services\\SysMain",
-         "value": "Start",
-         "type": "DWORD",
-         "on": "4",
-         "off": "2"
-        }
-       ],
-       "applied": false,
-       "on": false
       },
       {
        "id": "perf-io-page-lock",
@@ -15300,7 +15157,8 @@
         }
        ],
        "applied": false,
-       "on": false
+       "on": false,
+       "risk": "unsafe"
       }
      ]
     },
@@ -15357,7 +15215,8 @@
         }
        ],
        "applied": false,
-       "on": false
+       "on": false,
+       "risk": "unsafe"
       },
       {
        "id": "adv-04-14750",
@@ -15418,14 +15277,16 @@
          "data": [
           "5",
           "0"
-         ]
+         ],
+         "risk": "unsafe"
         },
         {
          "label": "Hiç",
          "data": [
           "0",
           "0"
-         ]
+         ],
+         "risk": "unsafe"
         }
        ],
        "default": 1,

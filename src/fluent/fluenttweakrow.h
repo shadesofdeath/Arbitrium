@@ -18,7 +18,11 @@
 
 #pragma once
 
+#include <QString>
+#include <QVector>
 #include <QWidget>
+
+#include <memory>
 
 class AppState;
 class FluentSlider;
@@ -35,6 +39,8 @@ public:
     /// \a categoryId is the owning category, the fallback for the row's glyph.
     FluentTweakRow(const Tweak &tweak, AppState *state, const QString &categoryId,
                    QWidget *parent = nullptr);
+    /// Out of line: the cached Layout below is complete only in the .cpp.
+    ~FluentTweakRow() override;
 
     /// The card clips its corners; the first and last rows have to clip their hover fill
     /// the same way or a square pixel shows at each corner.
@@ -60,13 +66,25 @@ private:
     /// badges and the description fall. Defined in the .cpp; only the row reads it.
     struct Layout;
     Layout measure(int width) const;
+    /// measure(\a width), cached against the width it was last asked for — see
+    /// TweakRow::layout for why. Cleared by the font, the language, the palette (the
+    /// badge colours are in it) and this row's own pending badge coming or going.
+    const Layout &layout(int width) const;
+    void invalidateLayout() { m_layoutWidth = -1; }
     void positionControl();
     QWidget *control() const;
+    /// The badge word the position the state holds earns: Tweak::riskAt(selected).
+    QString currentRisk() const;
+
+    mutable std::unique_ptr<Layout> m_layout;
+    mutable int m_layoutWidth = -1;   ///< the width m_layout answers; -1 for none
+    bool m_pendingShown = false;      ///< whether the BEKLİYOR badge is in the layout
+    QString m_riskShown;              ///< the risk word in the layout; empty for none
 
     QString m_id;
     QString m_name;
     QString m_desc;
-    QString m_risk;
+    QVector<QString> m_risks;         ///< per position: "cost" | "unsafe" | empty; see Tweak::riskAt
     const Icons::Glyph *m_glyph = nullptr;
     bool m_applicable = true;
     bool m_locked = false;

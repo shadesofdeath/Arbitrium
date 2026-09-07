@@ -1,5 +1,7 @@
 #include "apps.h"
 #include "console.h"
+#include "i18n.h"
+#include "scratch.h"
 #include "winpaths.h"
 
 #include <QDateTime>
@@ -359,6 +361,19 @@ bool alreadyCurrent(int exitCode)
     return exitCode == -1978335189 || exitCode == -1978335135;
 }
 
+/// One complete line of the script's output as text. The script pins UTF-8, so that is
+/// the first reading; a line that is not valid UTF-8 (a tool that ignored the console
+/// code page) falls back to the console's own. Whole lines only: a read that ends in the
+/// middle of a multibyte character would otherwise yield U+FFFD, and that one character
+/// used to flip the entire chunk to the OEM reading.
+QString decodeLine(const QByteArray &bytes)
+{
+    const QString text = QString::fromUtf8(bytes);
+    if (text.contains(QChar::ReplacementCharacter))
+        return Console::decode(bytes);
+    return text;
+}
+
 } // namespace
 
 // ------------------------------------------------------------------ Entry ---
@@ -516,9 +531,19 @@ Split split(const QVector<Entry> &packages, Manager preference)
     return s;
 }
 
-QString commandSummary(const Split &s, Operation op)
+QString commandSummary(const Split &s, Operation op, bool wingetPresent, bool chocoPresent)
 {
     QStringList lines;
+    // What Install-WinUtilWinget and Install-WinUtilChoco do first when the manager is
+    // not there: fetch it from the network and run it. That is a download and an
+    // install the command lines below do not show, and the confirmation is where it
+    // has to be said. Only for an install — the uninstall flow never calls either.
+    if (op == Operation::Install) {
+        if (!s.winget.isEmpty() && !wingetPresent)
+            lines << QStringLiteral("# ") + Locale::tr(QStringLiteral("apps.confirm.wingetBootstrap"));
+        if (!s.choco.isEmpty() && !chocoPresent)
+            lines << QStringLiteral("# ") + Locale::tr(QStringLiteral("apps.confirm.chocoBootstrap"));
+    }
     for (const QString &raw : s.winget) {
         QString id = raw;
         QString source = QStringLiteral("winget");
@@ -614,9 +639,11 @@ bool importSelection(const QString &path, QStringList *keys, int *unknown, QStri
 Runner::Runner(QObject *parent)
     : QObject(parent)
 {
+    // Only the log lives here. The scripts go through Scratch: this process is elevated,
+    // and a script it is about to run must not sit in a folder every process of the same
+    // user can write to.
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(dir);
-    m_scriptPath = dir + QStringLiteral("/apps.ps1");
     m_logPath = dir + QStringLiteral("/apps.log");
 }
 
@@ -655,23 +682,19 @@ bool Runner::upgradeAll(Manager m, QString *error)
         return false;
     }
 
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    const QString path = dir + QStringLiteral("/apps-upgrade.ps1");
-    QFile script(path);
-    if (!script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (error)
-            *error = script.errorString();
-        return false;
-    }
-    script.write("\xEF\xBB\xBF");
     // Without the token stub: this window is the user's own, and Write-WinUtilLog there
     // should read as a sentence, not as a token nobody parses.
     QString body = QString::fromUtf8(Preamble);
     body.replace(QStringLiteral("Write-Output \"ARB-LOG|$Level|$Component|$Message\""),
                  QStringLiteral("Write-Host \"[$Level] [$Component] $Message\""));
-    script.write(body.toUtf8());
-    script.write(upgradeBody(m).toUtf8());
-    script.close();
+    body += upgradeBody(m);
+    // The window outlives this process's interest in it, so the script removes itself
+    // once it has run: PowerShell has read the whole file by then, and -NoExit keeps the
+    // window regardless.
+    body += QStringLiteral("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n");
+    const QString path = Scratch::writeScript(QStringLiteral("apps-upgrade"), body, error);
+    if (path.isEmpty())
+        return false;
 
     // startDetached opens a console of its own (CREATE_NEW_CONSOLE), which is exactly
     // the "you can close this window if desired" WinUtil prints into it.
@@ -699,20 +722,18 @@ void Runner::start(Job job, const QString &body, int total)
         return;
     }
 
-    QFile script(m_scriptPath);
-    if (!script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QString error;
+    m_scriptPath = Scratch::writeScript(QStringLiteral("apps"),
+                                        QString::fromUtf8(Preamble) + QLatin1Char('\n') + body,
+                                        &error);
+    if (m_scriptPath.isEmpty()) {
+        qWarning("apps: %s", qUtf8Printable(error));
         m_job = job;
         Q_EMIT started(job, total);
         m_job = Job::None;
         Q_EMIT finished(job, false, 0);
         return;
     }
-    script.write("\xEF\xBB\xBF");
-    script.write(Preamble);
-    script.write("\n");
-    script.write(body.toUtf8());
-    script.write("\n");
-    script.close();
 
     m_job = job;
     m_total = total;
@@ -752,31 +773,27 @@ void Runner::consume()
 {
     if (!m_process)
         return;
-    const QByteArray raw = m_process->readAllStandardOutput();
+    QByteArray raw = m_process->readAllStandardOutput();
     if (raw.isEmpty())
         return;
 
-    // The script pins UTF-8, so that is the first reading; a chunk that is not valid
-    // UTF-8 (a tool that ignored the console code page) falls back to the console's own.
-    QString text = QString::fromUtf8(raw);
-    if (text.contains(QChar::ReplacementCharacter))
-        text = Console::decode(raw);
-
-    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    text.replace(QLatin1Char('\r'), QLatin1Char('\n'));   // winget's progress rewrites
-    text.prepend(m_carry);
-    m_carry.clear();
+    // Split into lines on the bytes and decode each line whole: CR and LF never occur
+    // inside a multibyte UTF-8 sequence, so this is safe, and a character a read cut in
+    // half stays in the carry until its other half arrives. A "\r\n" split across two
+    // reads yields one empty line, which handleLine() drops.
+    raw.replace("\r\n", "\n");
+    raw.replace('\r', '\n');   // winget's progress rewrites
+    m_carry.append(raw);
 
     int from = 0;
     while (true) {
-        const int nl = text.indexOf(QLatin1Char('\n'), from);
-        if (nl < 0) {
-            m_carry = text.mid(from);
+        const int nl = int(m_carry.indexOf('\n', from));
+        if (nl < 0)
             break;
-        }
-        handleLine(text.mid(from, nl - from));
+        handleLine(decodeLine(m_carry.mid(from, nl - from)));
         from = nl + 1;
     }
+    m_carry.remove(0, from);
 }
 
 void Runner::handleLine(const QString &raw)
@@ -855,9 +872,11 @@ void Runner::onFinished(int exitCode)
 
     consume();
     if (!m_carry.isEmpty()) {
-        handleLine(m_carry);
+        handleLine(decodeLine(m_carry));
         m_carry.clear();
     }
+    Scratch::discard(m_scriptPath);
+    m_scriptPath.clear();
 
     QFile log(m_logPath);
     if (log.open(QIODevice::Append | QIODevice::Text)) {

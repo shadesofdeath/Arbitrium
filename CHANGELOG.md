@@ -4,6 +4,157 @@ Bu dosya sürümler arasındaki dikkate değer değişiklikleri listeler.
 Biçim [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) temellidir ve
 proje [Semantic Versioning](https://semver.org/lang/tr/) kullanır.
 
+## [0.16.0] — 2026-09-07
+
+Ağacın tamamına yapılan bir incelemenin bulguları: iki gerçek veri ve durum hatası, bir avuç
+güvenlik zayıflığı, ana iş parçacığını kilitleyen çağrılar, kabuklar arası tutarsızlıklar ve
+katalogda kendi kuralını çiğneyen satırlar. Hiçbiri yeni bir özellik değil; hepsi programın
+zaten yaptığını söylediği şeyi gerçekten yapması.
+
+### Düzeltildi
+
+#### Veri ve durum
+
+- **Temizleyici junction'ların içine giriyordu** — Qt 6'da bir junction symlink sayılmıyor;
+  `QDirIterator` içine iniyor, dosyaları hedefte siliyor, sonra bağlantıyı kaldırıyordu.
+  `%TEMP%` altındaki bir proje junction'ı ya da `Windows.old` içindeki canlı profile işaret
+  eden junction'lar bu yürüyüşle boşalabilirdi. Yürüyüş artık dizin dizin kendi iniyor,
+  `FILE_ATTRIBUTE_REPARSE_POINT` taşıyan bir dizine hiç girmiyor, onu yalnızca bağlantı
+  olarak kaldırıyor. `icacls` çağrısı da `/L` ile bağlantıları izlemiyor.
+- **"Varsayılana dön" ayarı açık bırakabiliyordu** — günlükteki "ilk görülen" değer, makine
+  bir ayarda zaten açık bulunduğunda açık değerin kendisiydi; kapa-aç-kapa dizisi ayarı hep
+  açıkta bırakıyordu. Günlükteki değer katalogun varsayılan dışı bir konumuna denk geliyorsa
+  artık katalogun varsayılanı yazılıyor. Günlük kayıtları konumla (`id#index`) değil
+  (hive, yol, değer) ile eşleniyor; katalog sırası değişince yanlış değere yazılmıyor.
+- **Günlük geri alma** — her uygulama bir toplu iş kimliğiyle damgalanıyor; aynı toplu işte
+  bütünüyle silinen bir anahtarın içindeki değerler tek tek geri alınamıyor (yarım bir bağlam
+  menüsü girdisi oluşuyordu). Günlük satırı yazma başarılı olduktan sonra yazılıyor; başarısız
+  bir uygulamadan sonra satır makinenin gerçek konumunu gösteriyor. Bilinmeyen tür ya da
+  hive taşıyan günlük kayıtları yok sayılıyor.
+- **Katalogda hizmet çakışmaları** — dokuz satır `Services\<ad>\Start` yazıyor ve Hizmetler
+  sayfasının kendi satırlarıyla kavga ediyordu (CONTRIBUTING'in kuralı). Sekizi silindi
+  (`perf-superfetch`, `upd-diagtrack`, `sec-remote-registry`, `net-network-discovery`,
+  `net-ics`, `upd-task-xbox`, `gt-nvidia-telemetry`, `gt-intel-telemetry`); `sec-wpad`
+  yalnızca `WpadOverride` yazıyor. `sec-rdp-nla` de silindi: stok Windows'ta zaten açık,
+  "kapalı" değeri makineyi zayıflatıyordu. `sec-anonymous-sid` içindeki açık=kapalı girdisi
+  kaldırıldı; `RealTimeIsUniversal` QWORD yerine belgelendiği gibi DWORD.
+- **Bilgi toplayıcı anahtar yaratıyordu** — ham `QSettings` olmayan anahtarı oluşturuyordu;
+  varsayılan tarayıcının `Application` alt anahtarı olmayan makinede her açılış HKCR altında
+  boş bir anahtar bırakıyordu. Bütün okumalar `Registry::openKey` üzerinden.
+- **Hizmet başlangıç türü SCM'ye de bildiriliyor** — kayıt defterine yazılan `Start` ve
+  `DelayedAutostart` artık `ChangeServiceConfig` ile hizmet denetim yöneticisine de
+  iletiliyor; `services.msc` ve `sc qc` yeniden başlatmayı beklemeden aynı şeyi görüyor.
+
+#### Pencere ve akış
+
+- **Kapatma korumasız** — winget, DISM, PowerShell ya da temizleyici çalışırken pencereyi
+  kapatmak süreci yarı yolda öldürüyordu. `closeEvent` sayfalara soruyor, onay istiyor,
+  temizleyiciyi işbirliğiyle durduruyor. Temizleyici motoru `terminate()` yerine iptal edip
+  bekliyor.
+- **Kurulum sihirbazı** — Alt+F4 ile kapatmak `finished` yaymıyor, `main()` içindeki olay
+  döngüsü penceresiz bir yönetici sürecini sonsuza dek bekletiyordu; × düğmesi kurulumu
+  tamamlanmış saymadığından sihirbaz her açılışta geri geliyordu. Her çıkış tek yoldan.
+- **Tek örnek** — ikinci bir kopya artık açılmıyor (`instance.lock`); güncelleme ve UAC
+  yeniden başlatmalarındaki devir teslim için beş saniye bekliyor.
+- **Ana iş parçacığını kilitleyenler** — TrustedInstaller servis başlatma (15 sn'ye kadar)
+  ve Explorer yeniden başlatma bekleyişleri (4 sn) artık pompalanıyor ya da arka planda;
+  güncelleyicinin özet ve yazma işi ayrı iş parçacığında; dil değişimi sistem bilgisini
+  yeniden toplamıyor, önbellekteki ham okumaları yeniden biçimliyor; uygulama taraması
+  PNG çözmeyi arka planda yapıyor ve 120 sn'de vazgeçiyor.
+- **Explorer yeniden başlarken güncelleme teklifi** — teklif, uygulama perdesi kalkana dek
+  erteleniyor; kabuksuz bir masaüstünün üstüne kipli pencere açılmıyor.
+
+#### Kabuklar
+
+- **Filtre ve sıralama kabuk değişince kayboluyordu** — filtre `AppState`'te, sıralama
+  `MainWindow`'da, kopyaları kontrollerde yaşıyordu; Fluent'te seçilen "Değiştirilen"
+  Klasik'e geçince listede kalıyor, kontrolde "Tümü" görünüyordu. İkisi de `AppState`'te;
+  iki kabuk da oradan başlıyor ve değişimi dinliyor. Fluent başlığı bir sıralama düğmesi
+  kazandı.
+- **Fluent'te uygulama perdesi** arama kutusunu ve rayın ilk düğmesini açıkta bırakıyordu;
+  perde artık başlık çubuğu dışında her şeyi örtüyor (`overlayRegion`).
+- **Arama her tuşta 700 satırı yeniden kuruyordu** — 250 ms geciktirme; sonuç kümesi
+  değişmediyse yeniden kurulmuyor. Satırlar ölçümü genişlik başına önbellekliyor; Fluent
+  satırı yalnızca kendi bekleyen durumu değişince yeniden ölçüyor.
+- **Tema değişimi** kaydırma alanlarını değil yalnızca kaydırma çubuklarını yeniden
+  cilalıyor.
+- **Klavye** — PillButton, Fluent düğmeleri, parçalı denetim, kategori satırları, ray ve
+  pencere düğmeleri Tab ile ulaşılabiliyor; Boşluk/Enter basıyor, oklar geziyor, odak
+  halkası çiziliyor.
+- **Çerçevesiz pencere** — yaslandığında gölge payı çöküyor (28 px'lik boşluk kalmıyor);
+  en küçük boyut birincil ekrana değil pencerenin ekranına göre; büyütme düğmesi
+  `WM_NCHITTEST`'e `HTMAXBUTTON` diyor, Windows 11 Snap Layouts menüsü açılıyor.
+- Preset adı ve dosya adı `.arg` zincirine ilk argüman olarak girmiyor (içinde `%` olan
+  bir ad sayıyı yutuyordu). Sağ tık menüsü ekranın dışına taşmıyor. Chrome ayarlayıcıları
+  boş `QPointer`'a karşı korunuyor.
+
+#### Güvenlik
+
+- **Üretilen betikler** `%APPDATA%` yerine yalnızca yöneticilerin yazabildiği
+  `%ProgramData%\Arbitrium\run` altında, rastgele adla ve `CREATE_NEW` ile yazılıyor
+  (`Scratch`). Dizin bir reparse point ise kaldırılıyor, sahibi yönetici değilse alınıyor,
+  DACL her açılışta yeniden uygulanıyor.
+- **TrustedInstaller hedef çözümü** geçerli dizine ve `HKCU` App Paths'e bakmıyor: arama
+  yolu `System32;Windows;PATH`'in mutlak girdileri, App Paths yalnızca `HKLM`; `cmd.exe`
+  `%ComSpec%`'ten değil System32'den. Çözümlenen yol başlatmadan önce gösteriliyor.
+- `Registry::write` bilinmeyen türü `REG_SZ`'ye düşürmek yerine reddediyor; sayıya
+  çevrilemeyen DWORD/QWORD verisi hata. `removeKey` iki bileşenden sığ bir yolu silmiyor.
+  `revert` ham kayıt türünü koruyor (REG_NONE gibi türler BINARY'ye dönüşmüyor).
+- Güncelleyici indirmeyi 200 MB'ta kesiyor; sürüm karşılaştırması `-rc1` gibi son ekleri
+  sayı sanmıyor; eski exe'nin yedeği ilk açılışta değil temiz kapanışta siliniyor.
+
+#### Küçükler
+
+- Hizmet kilit listesi `sppsvc`, `EventSystem`, `SENS`, `KeyIso`, `Wcmsvc`, `NlaSvc`,
+  `TimeBrokerSvc`, `ClipSVC`, `LicenseManager`, `StorSvc` ile genişledi; on iki hizmet
+  daha uyarı notu taşıyor; üç ya da daha çok hizmetin bağlı olduğu bir hizmet bunu satırında
+  söylüyor (`svc.risk.dependents`).
+- `EnumServicesStatusEx` `ERROR_MORE_DATA` döngüsü; başlangıç girdileri `QSettings` yerine
+  `RegEnumValueW` ile (adında `/` olan değerler bozulmuyor); winget/features çıktısı
+  bayt düzeyinde satırlara bölünüp sonra çözülüyor (yarım UTF-8 dizisi OEM'e düşürmüyor).
+- Gölge kopya temizliği en yeniyi disk başına tutuyor; `keepDays` üç zaman damgasının en
+  yenisine bakıyor; `%TEMP%` bir sürücü kökü, profil klasörü ya da bunların üstündeki bir
+  klasörse o kök atlanıyor.
+- Aralık birimleri (`gün`, `satır`, `sn`, `%`, `ms`, …) on dilde çevriliyor (`unit.*`);
+  `RealTimeIsUniversal` için DWORD. On bir ölü çeviri anahtarı silindi.
+- `--self-test` dili kalıcı yazmıyor; `--own/--disown` diyaloğu doğru paletle; `--theme`
+  zinciri `Theme::parseScheme` üzerinden; UAC yeniden başlatması komut satırı bayraklarını
+  taşıyor. Çeviri kaçırma uyarısı anahtar başına bir kez; bellekte yalnızca `tr` ve geçerli
+  dil. Monitör pencere küçültülünce duruyor.
+- Güncelleme, UAC, SmartScreen ve Defender PUA'yı kapatabilen on satır `unsafe` rozeti
+  taşıyor; `sec-smb-signing` açıklaması 24H2'nin imzalamayı zaten zorunlu kıldığını
+  söylüyor.
+
+### Eklendi
+
+- **Sürüm imzası** — yayın işi `.sha256` dosyasını, GitHub'ın hiçbir belirtecinin ulaşamadığı
+  bir depo gizli değişkenindeki Ed25519 anahtarıyla imzalıyor ve `.sha256.sig` olarak ekliyor.
+  Güncelleyici, kaynağa gömülü açık anahtar (`src/releasekey.h`) varsa imzası olmayan ya da
+  doğrulanmayan bir sürümü çalıştırılabilir dosyayı indirmeden reddediyor. Doğrulama
+  TweetNaCl (kamu malı, `src/thirdparty`) ile; `--self-test` RFC 8032 test vektörünü ve
+  bozuk bir imzayı deniyor. Anahtar üretimi ve gizli değişken adı CONTRIBUTING'de; anahtar
+  kaynağa girene dek davranış eskisi gibi, teklif de bunu söylüyor.
+- **Seçenek başına tehlike rozeti** — çok konumlu bir satırın yalnızca tehlikeli konumu
+  kırmızı: `upd-auoptions` "Tamamen kapalı", `sec-smartscreen-apps` ve `sec-defender-pua`
+  "Kapalı", `ch-uac` "Kısılmadan" ve "Hiç". Rozet seçili konumu izliyor, parçalı denetimde
+  tehlikeli seçeneğin etiketi seçilmeden önce de o renkte.
+- Klasik başlıktaki sıralama simgesi klavyeyle ulaşılabiliyor.
+
+### Değiştirildi
+
+- **`wu-WPF…` kimlikleri küçük harfe** — 31 satır `wu-wpf-toggle-dark-mode` biçimine
+  geçti; katalogdaki `renamed` tablosu eski adları eşliyor ve preset, bekleyen değişiklik
+  stash'i ile günlük okunurken uygulanıyor (`Migration::canonicalTweakId`). Diskteki hiçbir
+  dosya yeniden yazılmıyor. Denetleyici artık her kimliğin küçük-harf-kebab olmasını ve
+  `renamed` tablosunun tutarlılığını da istiyor: 18 kontrol.
+- Günlük biçimi `batch` ve (BINARY için) `previousNativeType` alanlarını kazandı; eski
+  günlükler olduğu gibi okunuyor.
+- Katalog 669 satırdan 660'a; README sayıları buna göre. `tools/check-data.py` on sekize
+  çıktı: `task-` öneki, `Services\<ad>\Start` sahipliği, her konumda aynı veriyi yazan
+  girdi, aralık birimi anahtarları. `release.yml` veri denetleyicisini çalıştırıyor,
+  CHANGELOG'un tepesinin etiketle eşleştiğini denetliyor, `publish` işinin eylemleri SHA'ya
+  sabitlenmiş. CMake iki manifestin de sürümünü denetliyor.
+
 ## [0.15.2] — 2026-09-04
 
 Tweak satırları açıklamayı sütun genişliğinde sarıyor ve aldığı kadar uzuyor; metnin yanına

@@ -6,9 +6,12 @@
 //
 // Built on FramelessWindow rather than a QDialog so it carries the app's own chrome (the
 // card, the shadow, TitleBar's drag-to-move) instead of looking like a system dialog
-// bolted onto a themed app. Closing it from the titlebar's × counts as finishing with
-// whatever was chosen up to that point — it does not block first launch, since the
-// choices it makes are all cosmetic and every one of them is still in Ayarlar afterwards.
+// bolted onto a themed app. Closing it — the titlebar's ×, Alt+F4, the taskbar — counts
+// as finishing with whatever was chosen up to that point: it does not block first launch,
+// since the choices it makes are all cosmetic and every one of them is still in Ayarlar
+// afterwards. Every way out goes through closeEvent(), which is the one place setup is
+// marked complete and finished() is emitted; main() is parked in a local event loop on
+// that signal, and a close that skipped it left an invisible elevated process waiting.
 
 #pragma once
 
@@ -29,6 +32,9 @@ public:
 Q_SIGNALS:
     /// Setup is done — proceed to MainWindow.
     void finished();
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
 
 private:
     QWidget *buildLanguagePage();

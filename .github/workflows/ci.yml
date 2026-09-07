@@ -4,8 +4,8 @@
 # list, the link order, a missing rpcrt4, a library suffix set before project() instead of
 # after it — and every one of them could only be tested by tagging and watching a release run
 # to the end. This workflow answers the cheap half of that question in a few minutes: does the
-# commit configure, does it compile, does it link, and are the three data files the binary is
-# built around still readable.
+# commit configure, does it compile, does it link, and are the data files the binary is built
+# around still readable.
 #
 # It does not answer the expensive half, on purpose. release.yml builds a static Qt from
 # upstream tarballs — most of an hour on a cold cache — because the shipped executable has to
@@ -47,7 +47,7 @@
 # run of this workflow can do is read a repository that is already public: `contents: read`, no
 # secrets, nothing published, nothing cached that a later release consumes. release.yml's
 # publish job runs with `contents: write` and a token that can create a release and move a tag,
-# and that is where the stricter pinning would have to go first.
+# and that is where the stricter pinning is: every action in that job names a commit SHA.
 
 name: CI
 
@@ -99,7 +99,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check catalog.json, actions.json and i18n.json
+      - name: Check the data files
         shell: bash
         run: |
           set -euo pipefail

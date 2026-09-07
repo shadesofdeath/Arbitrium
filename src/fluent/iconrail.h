@@ -59,6 +59,10 @@ protected:
     void enterEvent(QEnterEvent *) override;
     void leaveEvent(QEvent *) override;
     bool event(QEvent *) override;
+    /// The rail is one Tab stop: Up and Down walk a focus cursor over the buttons, the
+    /// cog last, and Space or Return presses the one it is on.
+    void keyPressEvent(QKeyEvent *) override;
+    void focusInEvent(QFocusEvent *) override;
 
 private:
     /// The row of a button: 40×40 when closed, the rail's width less the margins when
@@ -73,6 +77,7 @@ private:
     int m_selected = 0;
     int m_hovered = -2;
     int m_pressed = -2;
+    int m_focus = -2;                        ///< the keyboard cursor; -2 when the rail has no focus
     qreal m_progress = 0.0;                  ///< 0 closed … 1 open
     QVariantAnimation *m_slide = nullptr;
     QTimer *m_openDelay = nullptr;

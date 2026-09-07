@@ -120,6 +120,16 @@ bool CleanerPage::scanning() const
     return m_engine->scanning();
 }
 
+bool CleanerPage::busy() const
+{
+    return m_engine->cleaning();
+}
+
+void CleanerPage::cancel()
+{
+    m_engine->cancel();
+}
+
 qint64 CleanerPage::reclaimableBytes() const
 {
     qint64 total = 0;

@@ -27,7 +27,9 @@ public:
     ~ClassicChrome() override;
 
     void build(QWidget *card, QWidget *stack) override;
-    int titleBarHeight() const override;
+    QRect titleBarRect() const override;
+    QRect maximizeButtonRect() const override;
+    void setMaximizeHovered(bool hovered) override;
 
     void setMaximized(bool maximized) override;
     void setSystemSummary(const QString &summary) override;
@@ -37,6 +39,8 @@ public:
     void setSubtitle(const QString &subtitle) override;
     void setPendingLabel(const QString &label) override;
     void setControlsVisible(bool visible) override;
+    void setFilterIndex(int filter) override;
+    void setSortActive(bool alphabetical) override;
     void setPending(int count) override;
     void setSummary(const QString &summary) override;
     void setNotice(const QString &text) override;

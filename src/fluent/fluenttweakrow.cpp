@@ -82,14 +82,21 @@ FluentTweakRow::FluentTweakRow(const Tweak &tweak, AppState *state, const QStrin
     , m_id(tweak.id)
     , m_name(tweak.displayName())
     , m_desc(tweak.displayDesc())
-    , m_risk(tweak.risk)
     , m_glyph(&FluentIcons::tweakGlyph(tweak, categoryId))
     , m_applicable(tweak.applicable)
     , m_locked(tweak.locked)
     , m_blockReason(tweak.blockReason())
     , m_state(state)
 {
+    m_pendingShown = state->isPending(m_id);
     setAttribute(Qt::WA_Hover, true);
+
+    // The word each position earns, resolved once through Tweak::riskAt so the row does
+    // not repeat its rule — see TweakRow, which keeps the same list.
+    m_risks.reserve(tweak.options.size());
+    for (int i = 0; i < tweak.options.size(); ++i)
+        m_risks.append(tweak.riskAt(i));
+    m_riskShown = currentRisk();
 
     // The height follows the width — see tweakrow.h — and the layout has to be told so,
     // or it takes sizeHint's single line and never asks.
@@ -111,6 +118,10 @@ FluentTweakRow::FluentTweakRow(const Tweak &tweak, AppState *state, const QStrin
             labels << option.displayLabel();
         m_segments = new SegmentedControl(labels, this);
         m_segments->setCurrentIndex(state->selected(m_id));
+        // A position's own price is painted on its segment, so it is read before the
+        // segment is chosen; the row's own word is on the badge already.
+        for (int i = 0; i < tweak.options.size(); ++i)
+            m_segments->setOptionRisk(i, tweak.options.at(i).risk);
         connect(m_segments, &SegmentedControl::currentIndexChanged, this,
                 [this](int index) { m_state->setSelected(m_id, index); });
     } else {
@@ -128,13 +139,32 @@ FluentTweakRow::FluentTweakRow(const Tweak &tweak, AppState *state, const QStrin
             m_slider->setCurrentIndex(m_state->selected(m_id));
         else
             m_toggle->setChecked(m_state->selected(m_id) == 1);
+        // On a row that prices its positions separately the risk badge follows the
+        // position — and like the pending badge below, one coming or going can push
+        // the badges onto a line of their own, so the row measures again.
+        const QString risk = currentRisk();
+        if (risk != m_riskShown) {
+            m_riskShown = risk;
+            invalidateLayout();
+            updateGeometry();
+            positionControl();
+        }
         update();
     });
     // The BEKLİYOR badge is a function of the pending set, which an apply empties all at
     // once without touching any single row — and a badge appearing can push the others
     // onto a line of their own, so the row measures again rather than only repainting.
+    // Only when its own badge actually comes or goes, though: the signal reaches every
+    // row on screen for every switch flipped anywhere, and re-measuring seven hundred
+    // rows for one of them was most of the lag behind each click.
     connect(state, &AppState::pendingChanged, this, [this] {
+        const bool pending = m_state->isPending(m_id);
+        if (pending == m_pendingShown)
+            return;
+        m_pendingShown = pending;
+        invalidateLayout();
         updateGeometry();
+        positionControl();
         update();
     });
 
@@ -158,13 +188,28 @@ FluentTweakRow::FluentTweakRow(const Tweak &tweak, AppState *state, const QStrin
     // The control measures itself on these two signals first — its connections were made
     // in its constructor, above — so the row sees the new width when it moves it.
     const auto remeasure = [this] {
+        invalidateLayout();
         updateGeometry();
         positionControl();
         update();
     };
     connect(Theme::notifier(), &Theme::Notifier::typefaceChanged, this, remeasure);
     connect(Locale::notifier(), &Locale::Notifier::languageChanged, this, remeasure);
+    // The badge colours are the palette's, and they are cached in the layout.
+    connect(Theme::notifier(), &Theme::Notifier::appearanceChanged, this,
+            [this] { invalidateLayout(); });
     positionControl();
+}
+
+FluentTweakRow::~FluentTweakRow() = default;
+
+const FluentTweakRow::Layout &FluentTweakRow::layout(int width) const
+{
+    if (!m_layout || m_layoutWidth != width) {
+        m_layout = std::make_unique<Layout>(measure(width));
+        m_layoutWidth = width;
+    }
+    return *m_layout;
 }
 
 FluentTweakRow::Layout FluentTweakRow::measure(int width) const
@@ -202,8 +247,12 @@ FluentTweakRow::Layout FluentTweakRow::measure(int width) const
     } else if (m_state->isPending(m_id)) {
         l.badges.append({Locale::tr(QStringLiteral("fluent.badge.pending")), t.accentSoft, t.accentText});
     }
-    if (m_applicable && !m_risk.isEmpty()) {
-        const bool unsafe = m_risk == QLatin1String("unsafe");
+    // The risk word for the position the state holds: the row's own, or — on a choice
+    // that prices its positions separately — the chosen segment's, which is why it is
+    // read here rather than fixed at construction.
+    const QString risk = currentRisk();
+    if (m_applicable && !risk.isEmpty()) {
+        const bool unsafe = risk == QLatin1String("unsafe");
         QColor ink = unsafe ? Theme::Color::Danger() : Theme::Color::Warn();
         QColor wash = ink;
         wash.setAlpha(0x26);
@@ -238,7 +287,7 @@ int FluentTweakRow::heightForWidth(int width) const
     // 1.4, 2px apart) come to 38.4 and sit centred inside it; a third line, or a larger
     // interface scale, lets the text win and the row grows with it. A control under the
     // text adds its own height below the band.
-    const Layout l = measure(width);
+    const Layout &l = layout(width);
     qreal h = 2 * PadY + l.region();
     if (l.stacked)
         h += StackGap + l.controlH;
@@ -266,12 +315,17 @@ QWidget *FluentTweakRow::control() const
     return m_segments;
 }
 
+QString FluentTweakRow::currentRisk() const
+{
+    return m_risks.value(m_state->selected(m_id));
+}
+
 void FluentTweakRow::positionControl()
 {
     QWidget *c = control();
     if (!c)
         return;
-    const Layout l = measure(width());
+    const Layout &l = layout(width());
     if (m_segments)
         m_segments->setAvailableWidth(l.controlAvail);
     if (l.stacked)
@@ -331,7 +385,7 @@ void FluentTweakRow::paintEvent(QPaintEvent *)
     if (!m_applicable)
         p.setOpacity(BlockedOpacity);
 
-    const Layout l = measure(width());
+    const Layout &l = layout(width());
 
     // Icon box, centred on the band it shares with the text.
     const qreal boxY = std::round(PadY + (l.region() - IconBox) / 2.0);

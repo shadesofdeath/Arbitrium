@@ -3,8 +3,20 @@
 
 #include <QDir>
 #include <QFileInfo>
-#include <QSettings>
 #include <QStandardPaths>
+
+#ifdef Q_OS_WIN
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+
+#  include <string>
+#  include <vector>
+#endif
 
 namespace Startup {
 namespace {
@@ -14,24 +26,15 @@ const QString Run32Path = QStringLiteral("Software\\Wow6432Node\\Microsoft\\Wind
 const QString ApprovedBase =
     QStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\");
 
-QSettings openKey(const QString &hive, const QString &path)
-{
-    return QSettings(QStringLiteral("HKEY_") + (hive == QLatin1String("HKCU")
-                                                    ? QStringLiteral("CURRENT_USER")
-                                                    : QStringLiteral("LOCAL_MACHINE"))
-                         + QLatin1Char('\\') + path,
-                     QSettings::NativeFormat);
-}
-
 /// The approval blob for one entry, in the spelling the catalogue and the tweak engine
 /// both use.
 ///
-/// Read through Registry rather than through the QSettings above, because QSettings
-/// decodes a REG_BINARY as UTF-16 text: twelve bytes come back as six, and any byte pair
-/// that is not a plain ASCII character comes back as something else entirely. These
-/// blobs are twelve bytes with a FILETIME in the tail, which is exactly the shape that
-/// destroys — and a blob that reads back wrong never matches the registry again, so
-/// every entry the user disabled reappears switched on the next time the app starts.
+/// Read through Registry rather than through QSettings, because QSettings decodes a
+/// REG_BINARY as UTF-16 text: twelve bytes come back as six, and any byte pair that is
+/// not a plain ASCII character comes back as something else entirely. These blobs are
+/// twelve bytes with a FILETIME in the tail, which is exactly the shape that destroys —
+/// and a blob that reads back wrong never matches the registry again, so every entry the
+/// user disabled reappears switched on the next time the app starts.
 QString approvedBlob(const QString &hive, const QString &path, const QString &name)
 {
     const Registry::Value value = Registry::read(Registry::hiveFromString(hive), path, name);
@@ -48,22 +51,111 @@ bool blobSaysEnabled(const QString &blob)
     return (first.toUShort(nullptr, 16) & 1) == 0;
 }
 
+#ifdef Q_OS_WIN
+
+const wchar_t *wide(const QString &s)
+{
+    return reinterpret_cast<const wchar_t *>(s.utf16());
+}
+
+/// %VAR% references resolved, the way Windows resolves a REG_EXPAND_SZ command before it
+/// runs it. Left as it was when the expansion fails: a command that reads oddly beats
+/// one that vanished.
+QString expandEnvironment(const QString &s)
+{
+    const std::wstring w = s.toStdWString();
+    const DWORD n = ExpandEnvironmentStringsW(w.c_str(), nullptr, 0);   // with the terminator
+    if (n == 0)
+        return s;
+    std::vector<wchar_t> out(n);
+    const DWORD written = ExpandEnvironmentStringsW(w.c_str(), out.data(), n);
+    if (written == 0 || written > n)
+        return s;
+    return QString::fromWCharArray(out.data(), int(written) - 1);
+}
+
+struct RunValue
+{
+    QString name;
+    QString command;
+};
+
+/// The string values of one Run key, straight from RegEnumValueW.
+///
+/// Not through QSettings, which this used to go through: QSettings treats `/` in a value
+/// name as a group separator and turns `\` into one on the way through, so an entry named
+/// after a path — installers do write "C:\Program Files\X\x.exe" as the *name* — came
+/// back with its name in pieces, and its approval blob was then looked up, and written,
+/// under a name Windows never had. The names here are what the key holds, byte for byte.
+///
+/// Only REG_SZ and REG_EXPAND_SZ: those are the two Windows runs, and the second is
+/// expanded here the way Windows expands it. The default (unnamed) value is skipped; it
+/// is not an entry Task Manager lists.
+QVector<RunValue> runValues(HKEY root, const QString &path)
+{
+    QVector<RunValue> values;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, wide(path), 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return values;
+
+    // 16383 characters is the documented maximum for a value name; the data buffer
+    // starts small and grows to whatever a value turns out to need.
+    std::vector<wchar_t> name(16384);
+    std::vector<BYTE> data(4096);
+    for (DWORD index = 0;;) {
+        DWORD nameLength = DWORD(name.size());
+        DWORD type = 0;
+        DWORD dataLength = DWORD(data.size());
+        const LONG status = RegEnumValueW(key, index, name.data(), &nameLength, nullptr,
+                                          &type, data.data(), &dataLength);
+        if (status == ERROR_NO_MORE_ITEMS)
+            break;
+        if (status == ERROR_MORE_DATA) {
+            // The data did not fit: grow, and ask for the same index again.
+            data.resize(size_t(dataLength) + sizeof(wchar_t));
+            continue;
+        }
+        ++index;
+        if (status != ERROR_SUCCESS || nameLength == 0)
+            continue;
+        if (type != REG_SZ && type != REG_EXPAND_SZ)
+            continue;
+
+        RunValue value;
+        value.name = QString::fromWCharArray(name.data(), int(nameLength));
+
+        // Bounded by the length the registry reported, then trimmed of terminators:
+        // nothing obliges a registry string to carry one, and reading up to the first
+        // NUL would run past the buffer on the ones that do not.
+        int chars = int(dataLength / sizeof(wchar_t));
+        const auto *text = reinterpret_cast<const wchar_t *>(data.data());
+        while (chars > 0 && text[chars - 1] == L'\0')
+            --chars;
+        value.command = QString::fromWCharArray(text, chars);
+        if (type == REG_EXPAND_SZ)
+            value.command = expandEnvironment(value.command);
+        values.append(value);
+    }
+
+    RegCloseKey(key);
+    return values;
+}
+
 void collectRun(const QString &hive, const QString &runPath, const QString &approvedKey,
                 const QString &source, QVector<Entry> *out)
 {
-    QSettings run = openKey(hive, runPath);
-
-    const QStringList names = run.childKeys();
-    for (const QString &name : names) {
+    const HKEY root = hive == QLatin1String("HKCU") ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+    const QVector<RunValue> values = runValues(root, runPath);
+    for (const RunValue &value : values) {
         Entry entry;
-        entry.name = name;
-        entry.command = run.value(name).toString();
+        entry.name = value.name;
+        entry.command = value.command;
         entry.source = source;
         entry.approvedHive = hive;
         entry.approvedPath = ApprovedBase + approvedKey;
-        entry.approvedValue = name;
+        entry.approvedValue = value.name;
 
-        entry.currentBlob = approvedBlob(hive, entry.approvedPath, name);
+        entry.currentBlob = approvedBlob(hive, entry.approvedPath, value.name);
         entry.enabled = blobSaysEnabled(entry.currentBlob);
 
         out->append(entry);
@@ -93,6 +185,8 @@ void collectFolder(const QString &hive, const QString &folder, const QString &so
         out->append(entry);
     }
 }
+
+#endif   // Q_OS_WIN
 
 } // namespace
 

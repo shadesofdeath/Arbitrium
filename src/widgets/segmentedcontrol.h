@@ -31,6 +31,12 @@ public:
     /// repaints; the selection and hover state are left alone.
     void setLabels(const QStringList &labels);
 
+    /// Marks segment \a index as a position with a price: its label is painted in the
+    /// colour the tweak rows' badge uses for that word — amber for "cost", red for
+    /// "unsafe" — so the danger reads before the segment is chosen, not only once the
+    /// badge has appeared for it. Anything else takes the mark off again.
+    void setOptionRisk(int index, const QString &risk);
+
     /// The natural control: every segment on one line, whatever width it was given.
     QSize sizeHint() const override;
 
@@ -55,6 +61,8 @@ protected:
     void mousePressEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
     void leaveEvent(QEvent *) override;
+    /// Left and Right move the selection; the control takes Tab focus for that.
+    void keyPressEvent(QKeyEvent *) override;
 
 private:
     /// A run of segments sharing one bordered line.
@@ -74,6 +82,7 @@ private:
     void relayout();
 
     QStringList m_labels;
+    QVector<QString> m_risks;   ///< one per segment, "cost" | "unsafe" | empty; empty until set
     int m_current = 0;
     int m_hovered = -1;
     qreal m_available = 0.0;   ///< the width given to setAvailableWidth; 0 is the natural line

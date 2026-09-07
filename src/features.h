@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <QByteArray>
 #include <QHash>
 #include <QObject>
 #include <QString>
@@ -128,10 +129,10 @@ private:
     int m_done = 0;
     int m_failures = 0;
     bool m_collecting = false;
-    QString m_carry;
+    QByteArray m_carry;    ///< an unterminated last line between reads, still as bytes
     QString m_json;
     QString m_transcript;
-    QString m_scriptPath;
+    QString m_scriptPath;  ///< the running job's script, from Scratch; discarded at the end
     QString m_logPath;
 };
 

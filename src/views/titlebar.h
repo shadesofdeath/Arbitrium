@@ -24,6 +24,11 @@ public:
     void setSystemSummary(const QString &summary);
     void setMaximized(bool maximized);
 
+    /// The maximise button's rectangle in the parent's coordinates, and the hover the
+    /// window relays while the native hit-test owns that rectangle — see Chrome.
+    QRect maximizeButtonRect() const;
+    void setMaximizeHovered(bool hovered);
+
     QSize sizeHint() const override;
 
 Q_SIGNALS:

@@ -3,6 +3,7 @@
 #include "../icons.h"
 #include "../theme.h"
 
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 
@@ -23,8 +24,32 @@ CategoryRow::CategoryRow(const QString &id, const QString &name, const QString &
     setFixedHeight(Theme::Metric::CategoryHeight);
     setCursor(Qt::ArrowCursor);   // the mockup keeps `cursor:default` on these rows
     setAttribute(Qt::WA_Hover, true);
+    // Tab, not click: the focus ring is for the keyboard user.
+    setFocusPolicy(Qt::TabFocus);
     connect(Theme::notifier(), &Theme::Notifier::accentChanged, this, qOverload<>(&QWidget::update));
     connect(Theme::notifier(), &Theme::Notifier::appearanceChanged, this, qOverload<>(&QWidget::update));
+}
+
+void CategoryRow::keyPressEvent(QKeyEvent *e)
+{
+    switch (e->key()) {
+    case Qt::Key_Space:
+    case Qt::Key_Return:
+    case Qt::Key_Enter:
+        e->accept();
+        Q_EMIT activated(m_id);
+        return;
+    case Qt::Key_Up:
+    case Qt::Key_Down:
+        // The rows are created top to bottom, so the tab chain runs down the list: the
+        // next focusable widget is the row below, the previous the row above.
+        e->accept();
+        focusNextPrevChild(e->key() == Qt::Key_Down);
+        return;
+    default:
+        break;
+    }
+    QWidget::keyPressEvent(e);
 }
 
 QSize CategoryRow::sizeHint() const
@@ -111,6 +136,12 @@ void CategoryRow::paintEvent(QPaintEvent *)
         p.setPen(Qt::NoPen);
         p.setBrush(Color::SurfaceHover());
         p.drawRoundedRect(r, Metric::ControlRadius, Metric::ControlRadius);
+    }
+    // Keyboard focus: a hairline ring in the accent, the way ToggleSwitch's border goes.
+    if (hasFocus()) {
+        p.setPen(QPen(Theme::accentInk(), 1.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), Metric::ControlRadius, Metric::ControlRadius);
     }
 
     const QColor fg = m_selected ? Theme::accentInk() : Color::TextSecondary();

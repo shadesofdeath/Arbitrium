@@ -2,6 +2,7 @@
 #include "i18n.h"
 
 #include "catalog.h"
+#include "migration.h"
 #include "registry.h"
 #include "settings.h"
 #include "tasks.h"
@@ -559,7 +560,13 @@ LoadResult load(const QString &path)
                                                   s.confirmBeforeApply);
         } else if (name == QLatin1String("tweak")) {
             const QXmlStreamAttributes a = xml.attributes();
-            const QString id = a.value(QStringLiteral("id")).toString();
+            // Through the rename table before the catalogue is asked: the file names a
+            // tweak by the id the build that wrote it used, and a tweak respelt since
+            // then would otherwise be counted under unknownIds and dropped — the one
+            // thing a rename must not cost the user. The id is read here for both
+            // shapes of row, so the version 1 `on` form is covered along with `position`.
+            const QString id =
+                Migration::canonicalTweakId(a.value(QStringLiteral("id")).toString());
             if (id.isEmpty())
                 continue;
             const Tweak *tweak = catalog.tweak(id);

@@ -7,10 +7,12 @@
 //   at the right, bottom-aligned with the text: the profile button
 //   below, the segmented filter: controlBg, 1px controlBorder, radius 5, padding 3,
 //   26px segments (padding 0 12, radius 3, 12px; selected card + text + a soft shadow,
-//   idle textSec), each with its 11px mono count at 70%
+//   idle textSec), each with its 11px mono count at 70% — and 8px after it the sort
+//   toggle, a square of the filter's height framed the same way, holding the classic
+//   header's 13px sort glyph: textSec idle, the accent when the list is alphabetical
 //
-// The pages that are not a tweak list hide the profile button and the filter, as the
-// classic header does.
+// The pages that are not a tweak list hide the profile button, the filter and the sort
+// toggle, as the classic header does.
 
 #pragma once
 
@@ -18,6 +20,41 @@
 #include <QWidget>
 
 class FluentButton;
+
+/// The alphabetical-order toggle beside the filter. The classic header paints its glyph
+/// straight onto itself; here it is a widget, so it can take focus and be pressed from
+/// the keyboard like the rest of the row.
+class FluentSortToggle : public QWidget
+{
+    Q_OBJECT
+
+public:
+    explicit FluentSortToggle(QWidget *parent = nullptr);
+
+    bool isActive() const { return m_active; }
+    /// Puts the toggle where the state says, without toggled() firing.
+    void setActive(bool on);
+
+    QSize sizeHint() const override;
+
+Q_SIGNALS:
+    void toggled(bool active);
+
+protected:
+    void paintEvent(QPaintEvent *) override;
+    void enterEvent(QEnterEvent *) override;
+    void leaveEvent(QEvent *) override;
+    void mousePressEvent(QMouseEvent *) override;
+    void mouseReleaseEvent(QMouseEvent *) override;
+    void keyPressEvent(QKeyEvent *) override;
+
+private:
+    void flip();
+
+    bool m_active = false;
+    bool m_hovered = false;
+    bool m_pressed = false;
+};
 
 class FluentSegmented : public QWidget
 {
@@ -42,6 +79,8 @@ protected:
     void mousePressEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
     void leaveEvent(QEvent *) override;
+    /// Left and Right move the selection; the control takes Tab focus for that.
+    void keyPressEvent(QKeyEvent *) override;
 
 private:
     qreal segmentWidth(int index) const;
@@ -67,13 +106,17 @@ public:
     void setSubtitle(const QString &subtitle);
     void setControlsVisible(bool visible);
     void setFilterCounts(int all, int changed, int enabled);
+    /// Neither of these fires the matching signal: they are the state's own position
+    /// being shown, not a change of it.
     void setFilterIndex(int index);
+    void setSortActive(bool alphabetical);
 
     QSize sizeHint() const override;
 
 Q_SIGNALS:
     /// 0 Tümü, 1 Değiştirilen, 2 Etkin — the handoff's order, not AppState's.
     void filterChanged(int index);
+    void sortToggled(bool alphabetical);
     void profileRequested();
 
 protected:
@@ -91,4 +134,5 @@ private:
     bool m_controlsVisible = true;
     FluentButton *m_profile = nullptr;
     FluentSegmented *m_filter = nullptr;
+    FluentSortToggle *m_sort = nullptr;
 };

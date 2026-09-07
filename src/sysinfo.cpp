@@ -64,6 +64,148 @@ QString formatBytes(quint64 bytes)
     return QStringLiteral("%1 GB").arg(qRound(gb));
 }
 
+QString onOff(const QVariant &v, bool invert = false)
+{
+    if (!v.isValid())
+        return Unknown;
+    const bool on = invert ? v.toInt() == 0 : v.toInt() != 0;
+    return on ? Locale::tr(QStringLiteral("sys.acik")) : Locale::tr(QStringLiteral("sys.kapali"));
+}
+
+/// Every reading collect() takes from the machine, in the form it came in: numbers,
+/// flags, dates, and the strings Windows itself wrote. Nothing in here has been through
+/// Locale::tr(), which is the point of the struct.
+///
+/// Facts holds finished sentences — "Açık", "Şebeke", "12 kayıt", a date the way the
+/// locale writes dates — so the only way to move one to another language is to build it
+/// again, and until 0.15.3 building it again meant reading the machine again: every
+/// language switch walked both Policies trees, every Uninstall entry, loaded tbs.dll,
+/// called NetUserGetInfo and enumerated the mounted volumes, on the GUI thread, for
+/// answers that had not changed. The readings are taken once into this and kept for the
+/// life of the process; format() turns them into a Facts as often as it is asked.
+///
+/// Where the source is a registry value whose absence is itself the answer, the QVariant
+/// is kept as read, invalid and all, so format() can make the same distinction the
+/// reader used to. A string that may legitimately be empty stays empty here; the "—" is
+/// format()'s to add.
+struct Raw
+{
+    bool filled = false;
+
+    // Sistem
+    QString product;            ///< ProductName, with "Windows 10" already corrected to 11
+    QString version;            ///< "24H2 · 26100.4202" — digits and a separator, no words
+    QString installDate;        ///< "dd.MM.yyyy", empty when the registry carries no date
+    QVariant secureBoot;        ///< UEFISecureBootEnabled; invalid where the key is absent
+    int tpm = 0;                ///< 2, 1, or 0 for none
+
+    // Kullanıcı
+    bool elevated = false;
+    QString userName;
+    QString computerName;
+    bool microsoftAccount = false;
+    int policies = 0;
+
+    // Donanım
+    QString cpu;                ///< "Ryzen 7 7800X3D · 8C/16T", empty when unknown
+    bool haveMemory = false;    ///< GlobalMemoryStatusEx answered, so the figures below hold
+    quint64 memoryInstalled = 0;
+    quint64 memoryVisible = 0;
+    quint64 memoryInUse = 0;
+    quint64 memoryFree = 0;
+    quint64 pageFile = 0;       ///< 0 when there is none
+    QString memoryKind;         ///< "DDR5-5600", empty when the modules do not say
+    int memorySlots = 0;
+    int memorySlotsFilled = 0;
+    QVector<Facts::Adapter> adapters;
+    bool haveSystemDrive = false;
+    QString systemDriveBus;     ///< "NVMe"; empty for a bus this does not name
+    quint64 systemDriveTotal = 0;
+    quint64 systemDriveFree = 0;
+    QString motherboard;
+    QString bios;               ///< "1.82 · UEFI"
+    QString cpuVendor;
+    QString cpuBaseClock;
+    QString cpuArchitecture;
+    bool cpuVirtualization = false;
+
+    // Oturum
+    QDateTime bootTime;
+    QDateTime lastLogon;
+    bool rebootPending = false;
+
+    // Ekran
+    int displays = 0;
+    QString resolution;
+    QString colorDepth;
+    int dpiPercent = 0;
+
+    // Ağ
+    bool haveAdapter = false;   ///< an operational adapter holding an IPv4 address was found
+    QString adapter;
+    QString ipv4;
+    QString macAddress;
+    QString linkSpeed;
+    QString dnsServer;
+    QString dnsSuffix;          ///< empty means a workgroup
+    QString ipv6;
+    QString gateway;
+    int adapterCount = 0;
+
+    // Güç
+    bool havePower = false;
+    quint8 acLineStatus = 255;
+    quint8 batteryFlag = 255;
+    quint8 batteryPercent = 255;
+    QString powerPlan;
+
+    // Güvenlik — each registry value as read; onOff() turns it into a word
+    QVariant defenderRealtime;  ///< DisableRealtimeMonitoring; invalid where tamper protection hides it
+    QVariant firewall;
+    QString smartScreen;        ///< "Off", "Warn", "Block", or empty
+    QVariant coreIsolation;
+    QVariant virtualization;
+
+    // Depolama
+    struct Volume
+    {
+        QString name;           ///< "C:"
+        QString fileSystem;     ///< "NTFS", empty when unknown
+        quint64 total = 0;
+        quint64 free = 0;
+    };
+    QVector<Volume> volumes;
+
+    // Bellenim
+    QString manufacturer;
+    QString model;
+    QString biosVendor;
+    QString biosDate;
+    QString smbios;
+    bool legacyBoot = false;
+
+    // Yazılım
+    int installed = 0;
+    int startup = 0;
+    QString dotNet;
+    QString powerShell;
+    QString defaultBrowser;
+
+    // Zaman & bölge
+    QString timeZone;
+    QString ntpServer;
+    QString locale;
+    QString keyboardLayout;
+
+    // Ek alanlar
+    QString buildBranch;
+    QString editionId;
+    QString virtualDesktop;
+    QString profilePath;
+    QString windowsDir;
+    QString systemDrive;
+};
+
 #ifdef Q_OS_WIN
 
 bool isElevated()
@@ -72,8 +214,8 @@ bool isElevated()
 }
 
 /// TPM version via the TPM Base Services, loaded on demand so tbs.dll is not a hard
-/// dependency on editions that lack it.
-QString tpmVersion()
+/// dependency on editions that lack it. 2, 1, or 0 for none.
+int tpmVersion()
 {
     struct TbsDeviceInfo
     {
@@ -92,17 +234,17 @@ QString tpmVersion()
     // native file dialogs load, which is not a trade this needs to make.
     HMODULE tbs = LoadLibraryExW(L"tbs.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!tbs)
-        return Locale::tr(QStringLiteral("sys.none"));
+        return 0;
 
-    QString result = Locale::tr(QStringLiteral("sys.none"));
+    int result = 0;
     if (auto fn = reinterpret_cast<GetDeviceInfoFn>(
             reinterpret_cast<void *>(GetProcAddress(tbs, "Tbsi_GetDeviceInfo")))) {
         TbsDeviceInfo info{};
         if (fn(sizeof(info), &info) == 0) {
             if (info.tpmVersion == 2)
-                result = QStringLiteral("2.0");
+                result = 2;
             else if (info.tpmVersion == 1)
-                result = QStringLiteral("1.2");
+                result = 1;
         }
     }
     FreeLibrary(tbs);
@@ -544,20 +686,154 @@ bool rebootPending()
 
 /// Number of policy values in force under a Policies root. Depth-limited because the
 /// tree can be deep and this only feeds one informational row.
-int countPolicyValues(const QString &root, int depth = 0)
+///
+/// Through Registry::openKey, like every other read in this file: a QSettings pointed
+/// straight at a key creates the key when it is absent, and HKCU\Software\Policies is
+/// absent on plenty of unmanaged machines.
+int countPolicyValues(Registry::Hive hive, const QString &path, int depth = 0)
 {
     if (depth > 3)
         return 0;
-    QSettings s(root, QSettings::NativeFormat);
+    QSettings s = Registry::openKey(hive, path);
     int n = s.childKeys().size();
     const QStringList groups = s.childGroups();
     for (const QString &g : groups)
-        n += countPolicyValues(root + QLatin1Char('\\') + g, depth + 1);
+        n += countPolicyValues(hive, path + QLatin1Char('\\') + g, depth + 1);
     return n;
 }
 
+void readSystem(Raw &r)
+{
+    QSettings cv = hklm(QStringLiteral("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"));
+
+    QString product = cv.value(QStringLiteral("ProductName")).toString();
+    const int build = cv.value(QStringLiteral("CurrentBuildNumber")).toString().toInt();
+    // The registry still says "Windows 10" on Windows 11; the build number is the truth.
+    if (build >= 22000)
+        product.replace(QStringLiteral("Windows 10"), QStringLiteral("Windows 11"));
+    r.product = product;
+
+    const QString display = cv.value(QStringLiteral("DisplayVersion")).toString();
+    const int ubr = cv.value(QStringLiteral("UBR")).toInt();
+    const QString buildString = ubr > 0 ? QStringLiteral("%1.%2").arg(build).arg(ubr)
+                                        : QString::number(build);
+    r.version = display.isEmpty() ? buildString : QStringLiteral("%1 · %2").arg(display, buildString);
+
+    const uint installSecs = cv.value(QStringLiteral("InstallDate")).toUInt();
+    if (installSecs > 0)
+        r.installDate = QDateTime::fromSecsSinceEpoch(installSecs).toString(QStringLiteral("dd.MM.yyyy"));
+
+    QSettings secureBoot = hklm(QStringLiteral("SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State"));
+    r.secureBoot = secureBoot.value(QStringLiteral("UEFISecureBootEnabled"));
+
+    r.tpm = tpmVersion();
+}
+
+void readUser(Raw &r)
+{
+    r.elevated = isElevated();
+    r.userName = qEnvironmentVariable("USERNAME");
+    r.computerName = QSysInfo::machineHostName().toUpper();
+
+    QSettings identity = hkcu(QStringLiteral("SOFTWARE\\Microsoft\\IdentityCRL\\UserExtendedProperties"));
+    r.microsoftAccount = !identity.childGroups().isEmpty();
+
+    r.policies = countPolicyValues(Registry::Hive::HKLM, QStringLiteral("SOFTWARE\\Policies"))
+                 + countPolicyValues(Registry::Hive::HKCU, QStringLiteral("Software\\Policies"));
+}
+
+/// The processor, the memory, the adapters, the system drive, the board and the firmware
+/// version — and the processor detail block, which reads the same key as the summary.
+void readHardware(Raw &r)
+{
+    QSettings cpuKey = hklm(QStringLiteral("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"));
+    QString cpuName = cpuKey.value(QStringLiteral("ProcessorNameString")).toString().trimmed();
+    cpuName.remove(QStringLiteral("(R)")).remove(QStringLiteral("(TM)")).remove(QStringLiteral("CPU"));
+    cpuName = cpuName.simplified();
+    if (!cpuName.isEmpty()) {
+        const CoreCounts cores = coreCounts();
+        r.cpu = cores.physical > 0
+                    ? QStringLiteral("%1 · %2C/%3T").arg(cpuName).arg(cores.physical).arg(cores.logical)
+                    : cpuName;
+    }
+
+    r.cpuVendor = cpuKey.value(QStringLiteral("VendorIdentifier")).toString();
+    const int mhz = cpuKey.value(QStringLiteral("~MHz")).toInt();
+    if (mhz > 0)
+        r.cpuBaseClock = QStringLiteral("%1 GHz").arg(QLocale().toString(mhz / 1000.0, 'f', 2));
+    r.cpuArchitecture = QSysInfo::currentCpuArchitecture();
+    r.cpuVirtualization = IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) != 0;
+
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    if (GlobalMemoryStatusEx(&mem)) {
+        r.haveMemory = true;
+        const MemoryModules &modules = memoryModules();
+
+        // ullTotalPhys is what the OS can address, not what is plugged in. Measured on the
+        // developer's laptop: 34,048,495,616 bytes against 34,359,738,368 installed, the
+        // 297 MiB difference being what the firmware and the integrated graphics keep. That
+        // gap happens to round away; a machine whose APU carves out 2 GB would have shown
+        // "15 GB" beside 16 GB of memory. The type 17 sum is the installed figure.
+        //
+        // It is only believed when it is at least the visible figure: installed memory
+        // cannot be less than what the OS is already using, so a table that says otherwise
+        // is not one to report from. That also covers the virtual machine with no type 17
+        // at all, where the sum is zero.
+        r.memoryVisible = mem.ullTotalPhys;
+        r.memoryInstalled = modules.installedBytes >= mem.ullTotalPhys ? modules.installedBytes
+                                                                       : mem.ullTotalPhys;
+        r.memoryKind = modules.kind;
+        r.memoryInUse = mem.ullTotalPhys - mem.ullAvailPhys;
+        r.memoryFree = mem.ullAvailPhys;
+        // The commit limit includes RAM, so the page file is the difference.
+        r.pageFile = mem.ullTotalPageFile > mem.ullTotalPhys ? mem.ullTotalPageFile - mem.ullTotalPhys
+                                                             : 0;
+    }
+
+    // Populated versus total memory slots, from the SMBIOS type 17 structures this file
+    // used to walk a second time here and now parses once, in memoryModules().
+    const MemoryModules &modules = memoryModules();
+    r.memorySlots = modules.slotCount;
+    r.memorySlotsFilled = modules.filledCount;
+
+    r.adapters = displayAdapters();
+
+    const QStorageInfo storage = QStorageInfo::root();
+    if (storage.isValid()) {
+        r.haveSystemDrive = true;
+        r.systemDriveBus = systemDriveBus();
+        r.systemDriveTotal = quint64(storage.bytesTotal());
+        r.systemDriveFree = quint64(storage.bytesAvailable());
+    }
+
+    QSettings biosKey = hklm(QStringLiteral("HARDWARE\\DESCRIPTION\\System\\BIOS"));
+    const QString boardVendor = biosKey.value(QStringLiteral("BaseBoardManufacturer")).toString().trimmed();
+    const QString boardName = biosKey.value(QStringLiteral("BaseBoardProduct")).toString().trimmed();
+    if (!boardName.isEmpty())
+        r.motherboard = boardVendor.isEmpty() ? boardName : QStringLiteral("%1 %2").arg(boardVendor, boardName);
+
+    const QString biosVersion = biosKey.value(QStringLiteral("BIOSVersion")).toString().trimmed();
+    if (!biosVersion.isEmpty()) {
+        QSettings secure = hklm(QStringLiteral("SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State"));
+        const bool uefi = secure.value(QStringLiteral("UEFISecureBootEnabled")).isValid();
+        r.bios = uefi ? QStringLiteral("%1 · UEFI").arg(biosVersion) : biosVersion;
+    }
+}
+
+void readSession(Raw &r)
+{
+    // The boot instant rather than the uptime: uptime ticks while the app is open and
+    // format() asks uptimeString() for it fresh each time, while the moment the machine
+    // came up is a fact that does not move.
+    const qint64 uptimeMs = qint64(GetTickCount64());
+    r.bootTime = QDateTime::currentDateTime().addMSecs(-uptimeMs);
+    r.lastLogon = lastLogonTime();
+    r.rebootPending = rebootPending();
+}
+
 /// Primary display mode plus how many panels are attached.
-void readDisplays(Facts &f)
+void readDisplays(Raw &r)
 {
     int attached = 0;
     DISPLAY_DEVICEW device{};
@@ -567,17 +843,16 @@ void readDisplays(Facts &f)
             ++attached;
         device.cb = sizeof(device);
     }
-    if (attached > 0)
-        f.displayCount = Locale::tr(QStringLiteral("sys.ekran")).arg(attached);
+    r.displays = attached;
 
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode)) {
-        f.resolution = mode.dmDisplayFrequency > 0
+        r.resolution = mode.dmDisplayFrequency > 0
                            ? QStringLiteral("%1×%2 @ %3 Hz").arg(mode.dmPelsWidth)
                                  .arg(mode.dmPelsHeight).arg(mode.dmDisplayFrequency)
                            : QStringLiteral("%1×%2").arg(mode.dmPelsWidth).arg(mode.dmPelsHeight);
-        f.colorDepth = QStringLiteral("%1 bit").arg(mode.dmBitsPerPel);
+        r.colorDepth = QStringLiteral("%1 bit").arg(mode.dmBitsPerPel);
     }
 
     // 96 dpi is 100%; Windows exposes the scaling factor only as a dpi value.
@@ -587,10 +862,7 @@ void readDisplays(Facts &f)
                 reinterpret_cast<void *>(GetProcAddress(user32, "GetDpiForSystem")))) {
             const UINT dpi = fn();
             if (dpi > 0)
-                // Through the table: the percent sign goes before the number in Turkish
-                // and after it almost everywhere else.
-                f.dpiScale = Locale::tr(QStringLiteral("sys.percentValue"))
-                                 .arg(qRound(dpi * 100.0 / 96.0));
+                r.dpiPercent = qRound(dpi * 100.0 / 96.0);
         }
     }
 
@@ -604,7 +876,7 @@ void readDisplays(Facts &f)
 }
 
 /// The first operational, non-loopback adapter that holds an IPv4 address.
-void readNetwork(Facts &f)
+void readNetwork(Raw &r)
 {
     ULONG size = 16 * 1024;
     QByteArray buffer(int(size), Qt::Uninitialized);
@@ -631,20 +903,21 @@ void readNetwork(Facts &f)
         if (!InetNtopW(AF_INET, &sa->sin_addr, ip, INET_ADDRSTRLEN))
             continue;
 
-        f.adapter = QString::fromWCharArray(a->FriendlyName).trimmed();
-        f.ipv4 = QString::fromWCharArray(ip);
+        r.haveAdapter = true;
+        r.adapter = QString::fromWCharArray(a->FriendlyName).trimmed();
+        r.ipv4 = QString::fromWCharArray(ip);
 
         if (a->PhysicalAddressLength > 0) {
             QStringList octets;
             octets.reserve(int(a->PhysicalAddressLength));
             for (ULONG i = 0; i < a->PhysicalAddressLength; ++i)
                 octets << QStringLiteral("%1").arg(a->PhysicalAddress[i], 2, 16, QLatin1Char('0')).toUpper();
-            f.macAddress = octets.join(QLatin1Char(':'));
+            r.macAddress = octets.join(QLatin1Char(':'));
         }
 
         if (a->TransmitLinkSpeed > 0 && a->TransmitLinkSpeed != ULLONG_MAX) {
             const qreal mbps = a->TransmitLinkSpeed / 1000000.0;
-            f.linkSpeed = mbps >= 1000
+            r.linkSpeed = mbps >= 1000
                               ? QStringLiteral("%1 Gb/s").arg(QLocale().toString(mbps / 1000.0, 'f', 1))
                               : QStringLiteral("%1 Mb/s").arg(qRound(mbps));
         }
@@ -653,32 +926,22 @@ void readNetwork(Facts &f)
             auto *dns = reinterpret_cast<sockaddr_in *>(a->FirstDnsServerAddress->Address.lpSockaddr);
             wchar_t text[INET_ADDRSTRLEN] = {};
             if (InetNtopW(AF_INET, &dns->sin_addr, text, INET_ADDRSTRLEN))
-                f.dnsServer = QString::fromWCharArray(text);
+                r.dnsServer = QString::fromWCharArray(text);
         }
 
-        const QString suffix = a->DnsSuffix ? QString::fromWCharArray(a->DnsSuffix).trimmed() : QString();
-        f.domain = suffix.isEmpty() ? Locale::tr(QStringLiteral("sys.calismaGrubu")) : suffix;
+        r.dnsSuffix = a->DnsSuffix ? QString::fromWCharArray(a->DnsSuffix).trimmed() : QString();
         break;
     }
 }
 
-void readPower(Facts &f)
+void readPower(Raw &r)
 {
     SYSTEM_POWER_STATUS power{};
     if (GetSystemPowerStatus(&power)) {
-        f.powerSource = power.ACLineStatus == 1   ? Locale::tr(QStringLiteral("sys.sebeke"))
-                        : power.ACLineStatus == 0 ? Locale::tr(QStringLiteral("sys.onBattery"))
-                                                  : Unknown;
-
-        if (power.BatteryFlag == 128 || power.BatteryLifePercent == 255) {
-            f.battery = Locale::tr(QStringLiteral("sys.none"));
-        } else {
-            const QString state = (power.BatteryFlag & 8)  ? Locale::tr(QStringLiteral("sys.sarjOluyor"))
-                                  : power.ACLineStatus == 1 ? Locale::tr(QStringLiteral("sys.batteryFull"))
-                                                            : Locale::tr(QStringLiteral("sys.kullanimda"));
-            f.battery = Locale::tr(QStringLiteral("sys.percentValue")).arg(int(power.BatteryLifePercent))
-                        + QStringLiteral(" · ") + state;
-        }
+        r.havePower = true;
+        r.acLineStatus = power.ACLineStatus;
+        r.batteryFlag = power.BatteryFlag;
+        r.batteryPercent = power.BatteryLifePercent;
     }
 
     // The active scheme's friendly name lives under its own GUID key.
@@ -687,46 +950,34 @@ void readPower(Facts &f)
     if (!guid.isEmpty()) {
         QSettings scheme = hklm(QStringLiteral("SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\") + guid);
         const QString name = scheme.value(QStringLiteral("FriendlyName")).toString();
-        f.powerPlan = name.isEmpty() ? guid : name.section(QLatin1Char(','), -1).trimmed();
+        r.powerPlan = name.isEmpty() ? guid : name.section(QLatin1Char(','), -1).trimmed();
     }
 }
 
-QString onOff(const QVariant &v, bool invert = false)
-{
-    if (!v.isValid())
-        return Unknown;
-    const bool on = invert ? v.toInt() == 0 : v.toInt() != 0;
-    return on ? Locale::tr(QStringLiteral("sys.acik")) : Locale::tr(QStringLiteral("sys.kapali"));
-}
-
-void readSecurity(Facts &f)
+void readSecurity(Raw &r)
 {
     QSettings defender = hklm(QStringLiteral("SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection"));
-    const QVariant realtime = defender.value(QStringLiteral("DisableRealtimeMonitoring"));
     // On a healthy machine this key is unreadable without elevation, which is tamper
-    // protection working as intended — report that instead of guessing "off".
-    f.defender = realtime.isValid() ? onOff(realtime, /*invert=*/true) : Locale::tr(QStringLiteral("sys.korumali"));
+    // protection working as intended — the invalid variant is kept so format() can report
+    // that instead of guessing "off".
+    r.defenderRealtime = defender.value(QStringLiteral("DisableRealtimeMonitoring"));
 
     QSettings firewall = hklm(QStringLiteral(
         "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile"));
-    f.firewall = onOff(firewall.value(QStringLiteral("EnableFirewall")));
+    r.firewall = firewall.value(QStringLiteral("EnableFirewall"));
 
     QSettings explorer = hklm(QStringLiteral("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer"));
-    const QString smart = explorer.value(QStringLiteral("SmartScreenEnabled")).toString();
-    if (!smart.isEmpty())
-        f.smartScreen = smart.compare(QStringLiteral("Off"), Qt::CaseInsensitive) == 0
-                            ? Locale::tr(QStringLiteral("sys.kapali"))
-                            : Locale::tr(QStringLiteral("sys.acik"));
+    r.smartScreen = explorer.value(QStringLiteral("SmartScreenEnabled")).toString();
 
     QSettings hvci = hklm(QStringLiteral(
         "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity"));
-    f.coreIsolation = onOff(hvci.value(QStringLiteral("Enabled")));
+    r.coreIsolation = hvci.value(QStringLiteral("Enabled"));
 
     QSettings guard = hklm(QStringLiteral("SYSTEM\\CurrentControlSet\\Control\\DeviceGuard"));
-    f.virtualization = onOff(guard.value(QStringLiteral("EnableVirtualizationBasedSecurity")));
+    r.virtualization = guard.value(QStringLiteral("EnableVirtualizationBasedSecurity"));
 }
 
-void readVolumes(Facts &f)
+void readVolumes(Raw &r)
 {
     const QList<QStorageInfo> mounted = QStorageInfo::mountedVolumes();
     for (const QStorageInfo &volume : mounted) {
@@ -739,38 +990,24 @@ void readVolumes(Facts &f)
         if (root.size() < 2 || root.at(1) != QLatin1Char(':'))
             continue;
 
-        const qreal total = qreal(volume.bytesTotal());
-        const qreal free = qreal(volume.bytesAvailable());
-
-        Facts::Volume entry;
+        Raw::Volume entry;
         entry.name = root;
-        entry.used = total > 0.0 ? qBound(0.0, (total - free) / total, 1.0) : 0.0;
-
-        const QString fs = QString::fromLatin1(volume.fileSystemType()).toUpper();
-        entry.detail = Locale::tr(QStringLiteral("sys.bos"))
-                           .arg(formatBytes(quint64(volume.bytesTotal())),
-                                formatBytes(quint64(volume.bytesAvailable())));
-        if (!fs.isEmpty())
-            entry.detail.prepend(fs + QStringLiteral(" · "));
-
-        f.volumes.append(entry);
+        entry.fileSystem = QString::fromLatin1(volume.fileSystemType()).toUpper();
+        entry.total = quint64(volume.bytesTotal());
+        entry.free = quint64(volume.bytesAvailable());
+        r.volumes.append(entry);
     }
-}
-
-QString formatCount(quint64 n)
-{
-    return QLocale().toString(qulonglong(n));
 }
 
 /// Machine, board and firmware identity. All of it sits in one registry key that
 /// Windows populates from SMBIOS at boot.
-void readFirmware(Facts &f)
+void readFirmware(Raw &r)
 {
     QSettings bios = hklm(QStringLiteral("HARDWARE\\DESCRIPTION\\System\\BIOS"));
-    f.manufacturer = orUnknown(bios.value(QStringLiteral("SystemManufacturer")).toString());
-    f.model = orUnknown(bios.value(QStringLiteral("SystemProductName")).toString());
-    f.biosVendor = orUnknown(bios.value(QStringLiteral("BIOSVendor")).toString());
-    f.biosDate = orUnknown(bios.value(QStringLiteral("BIOSReleaseDate")).toString());
+    r.manufacturer = bios.value(QStringLiteral("SystemManufacturer")).toString();
+    r.model = bios.value(QStringLiteral("SystemProductName")).toString();
+    r.biosVendor = bios.value(QStringLiteral("BIOSVendor")).toString();
+    r.biosDate = bios.value(QStringLiteral("BIOSReleaseDate")).toString();
 
     // The SMBIOS version lives in the first two bytes of the raw table header.
     const QByteArray &raw = smbiosTable();
@@ -778,71 +1015,35 @@ void readFirmware(Facts &f)
         const uchar major = uchar(raw.at(1));
         const uchar minor = uchar(raw.at(2));
         if (major > 0)
-            f.smbios = QStringLiteral("%1.%2").arg(major).arg(minor);
+            r.smbios = QStringLiteral("%1.%2").arg(major).arg(minor);
     }
 
     // A UEFI machine answers this call; a legacy BIOS one fails with
     // ERROR_INVALID_FUNCTION. The dummy GUID is the documented probe.
     SetLastError(ERROR_SUCCESS);
     GetFirmwareEnvironmentVariableW(L"", L"{00000000-0000-0000-0000-000000000000}", nullptr, 0);
-    f.bootMode = GetLastError() == ERROR_INVALID_FUNCTION
-                     ? Locale::tr(QStringLiteral("sys.bootMode.legacy"))
-                     : QStringLiteral("UEFI");
-}
-
-void readProcessorDetail(Facts &f)
-{
-    QSettings cpu = hklm(QStringLiteral("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"));
-    f.cpuVendor = orUnknown(cpu.value(QStringLiteral("VendorIdentifier")).toString());
-
-    const int mhz = cpu.value(QStringLiteral("~MHz")).toInt();
-    if (mhz > 0)
-        f.cpuBaseClock = QStringLiteral("%1 GHz").arg(QLocale().toString(mhz / 1000.0, 'f', 2));
-
-    f.cpuArchitecture = QSysInfo::currentCpuArchitecture();
-    f.cpuVirtualization = IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)
-                              ? Locale::tr(QStringLiteral("sys.acik"))
-                              : Locale::tr(QStringLiteral("sys.kapali"));
-}
-
-void readMemoryDetail(Facts &f)
-{
-    MEMORYSTATUSEX memory{};
-    memory.dwLength = sizeof(memory);
-    if (GlobalMemoryStatusEx(&memory)) {
-        f.memoryInUse = formatBytes(memory.ullTotalPhys - memory.ullAvailPhys);
-        f.memoryFree = formatBytes(memory.ullAvailPhys);
-
-        // The commit limit includes RAM, so the page file is the difference.
-        if (memory.ullTotalPageFile > memory.ullTotalPhys)
-            f.pageFile = formatBytes(memory.ullTotalPageFile - memory.ullTotalPhys);
-        else
-            f.pageFile = Locale::tr(QStringLiteral("sys.none"));
-    }
-
-    // Populated versus total memory slots, from the SMBIOS type 17 structures this file
-    // used to walk a second time here and now parses once, in memoryModules().
-    const MemoryModules &modules = memoryModules();
-    if (modules.slotCount > 0)
-        f.memorySlots = Locale::tr(QStringLiteral("sys.slotsFilled"))
-                            .arg(modules.filledCount)
-                            .arg(modules.slotCount);
+    r.legacyBoot = GetLastError() == ERROR_INVALID_FUNCTION;
 }
 
 /// Counts the values under a Run key.
-int countRunEntries(const QString &root)
+int countRunEntries(Registry::Hive hive, const QString &path)
 {
-    return QSettings(root, QSettings::NativeFormat).childKeys().size();
+    return Registry::openKey(hive, path).childKeys().size();
 }
 
 /// Counts uninstall entries that actually carry a display name.
-int countInstalled(const QString &root)
+///
+/// Through Registry::openKey rather than a QSettings on the path, because the per-user
+/// Uninstall key is not there on an account that has never installed anything for itself
+/// alone — and a QSettings that opens it creates it. An elevated, read-only collector
+/// was leaving empty keys behind.
+int countInstalled(Registry::Hive hive, const QString &path)
 {
-    QSettings s(root, QSettings::NativeFormat);
+    QSettings s = Registry::openKey(hive, path);
     int n = 0;
     const QStringList children = s.childGroups();
     for (const QString &child : children) {
-        QSettings entry(root + QLatin1Char('\\') + child, QSettings::NativeFormat);
+        QSettings entry = Registry::openKey(hive, path + QLatin1Char('\\') + child);
         if (!entry.value(QStringLiteral("DisplayName")).toString().trimmed().isEmpty()
             && entry.value(QStringLiteral("SystemComponent")).toInt() == 0)
             ++n;
@@ -850,43 +1051,44 @@ int countInstalled(const QString &root)
     return n;
 }
 
-void readSoftware(Facts &f)
+void readSoftware(Raw &r)
 {
-    const int installed =
-        countInstalled(QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"))
-        + countInstalled(QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"))
-        + countInstalled(QStringLiteral("HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"));
-    f.installedPrograms = Locale::tr(QStringLiteral("sys.kayit")).arg(installed);
+    using Registry::Hive;
+    r.installed =
+        countInstalled(Hive::HKLM, QStringLiteral("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"))
+        + countInstalled(Hive::HKLM, QStringLiteral("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"))
+        + countInstalled(Hive::HKCU, QStringLiteral("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"));
 
-    const int startup =
-        countRunEntries(QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"))
-        + countRunEntries(QStringLiteral("HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"))
-        + countRunEntries(QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"));
-    f.startupEntries = Locale::tr(QStringLiteral("sys.giris")).arg(startup);
+    r.startup =
+        countRunEntries(Hive::HKLM, QStringLiteral("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"))
+        + countRunEntries(Hive::HKCU, QStringLiteral("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"))
+        + countRunEntries(Hive::HKLM, QStringLiteral("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"));
 
     QSettings ndp = hklm(QStringLiteral("SOFTWARE\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full"));
     const int release = ndp.value(QStringLiteral("Release")).toInt();
     if (release > 0) {
         const QString version = ndp.value(QStringLiteral("Version")).toString();
-        f.dotNet = version.isEmpty() ? QStringLiteral("release %1").arg(release) : version;
+        r.dotNet = version.isEmpty() ? QStringLiteral("release %1").arg(release) : version;
     }
 
     QSettings ps = hklm(QStringLiteral("SOFTWARE\\Microsoft\\PowerShell\\3\\PowerShellEngine"));
-    f.powerShell = orUnknown(ps.value(QStringLiteral("PowerShellVersion")).toString());
+    r.powerShell = ps.value(QStringLiteral("PowerShellVersion")).toString();
 
     QSettings choice = hkcu(QStringLiteral(
         "SOFTWARE\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice"));
-    QString progId = choice.value(QStringLiteral("ProgId")).toString();
+    const QString progId = choice.value(QStringLiteral("ProgId")).toString();
     if (!progId.isEmpty()) {
-        // Turn "MSEdgeHTM" / "ChromeHTML" into something a person recognises.
-        QSettings app(QStringLiteral("HKEY_CLASSES_ROOT\\") + progId + QStringLiteral("\\Application"),
-                      QSettings::NativeFormat);
+        // Turn "MSEdgeHTM" / "ChromeHTML" into something a person recognises. Through
+        // openKey for the same reason as countInstalled(): a ProgId with no Application
+        // subkey is ordinary, and HKCR is a view onto HKLM\SOFTWARE\Classes, so the empty
+        // key a plain QSettings created here landed in the machine hive.
+        QSettings app = Registry::openKey(Hive::HKCR, progId + QStringLiteral("\\Application"));
         const QString friendly = app.value(QStringLiteral("ApplicationName")).toString();
-        f.defaultBrowser = friendly.isEmpty() ? progId : friendly;
+        r.defaultBrowser = friendly.isEmpty() ? progId : friendly;
     }
 }
 
-void readLocale(Facts &f)
+void readLocale(Raw &r)
 {
     QSettings tz = hklm(QStringLiteral("SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation"));
     QString zone = tz.value(QStringLiteral("TimeZoneKeyName")).toString().trimmed();
@@ -900,46 +1102,46 @@ void readLocale(Facts &f)
     // Qt asks the zone's full rules and answers in seconds.
     const int secs = QDateTime::currentDateTime().offsetFromUtc();
     const int mins = qAbs(secs) / 60;
-    zone = QStringLiteral("%1 (UTC%2%3%4)")
-               .arg(zone.isEmpty() ? QStringLiteral("—") : zone,
-                    secs < 0 ? QStringLiteral("-") : QStringLiteral("+"))
-               .arg(mins / 60)
-               .arg(mins % 60 ? QStringLiteral(":%1").arg(mins % 60, 2, 10, QLatin1Char('0'))
-                              : QString());
-    f.timeZone = orUnknown(zone);
+    r.timeZone = QStringLiteral("%1 (UTC%2%3%4)")
+                     .arg(zone.isEmpty() ? Unknown : zone,
+                          secs < 0 ? QStringLiteral("-") : QStringLiteral("+"))
+                     .arg(mins / 60)
+                     .arg(mins % 60 ? QStringLiteral(":%1").arg(mins % 60, 2, 10, QLatin1Char('0'))
+                                    : QString());
 
     QSettings w32 = hklm(QStringLiteral("SYSTEM\\CurrentControlSet\\Services\\W32Time\\Parameters"));
-    QString ntp = w32.value(QStringLiteral("NtpServer")).toString();
-    f.ntpServer = orUnknown(ntp.section(QLatin1Char(','), 0, 0));
+    const QString ntp = w32.value(QStringLiteral("NtpServer")).toString();
+    r.ntpServer = ntp.section(QLatin1Char(','), 0, 0);
 
-    f.locale = QLocale::system().nativeLanguageName() + QStringLiteral(" · ")
+    // The system's locale, not the interface language — it is a fact about the machine.
+    r.locale = QLocale::system().nativeLanguageName() + QStringLiteral(" · ")
                + QLocale::system().nativeTerritoryName();
 
     wchar_t layout[KL_NAMELENGTH] = {};
     if (GetKeyboardLayoutNameW(layout))
-        f.keyboardLayout = QString::fromWCharArray(layout);
+        r.keyboardLayout = QString::fromWCharArray(layout);
 }
 
-void readIdentity(Facts &f)
+void readIdentity(Raw &r)
 {
     QSettings cv = hklm(QStringLiteral("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"));
-    f.buildBranch = orUnknown(cv.value(QStringLiteral("BuildBranch")).toString());
-    f.editionId = orUnknown(cv.value(QStringLiteral("EditionID")).toString());
-    f.profilePath = orUnknown(QDir::toNativeSeparators(qEnvironmentVariable("USERPROFILE")));
+    r.buildBranch = cv.value(QStringLiteral("BuildBranch")).toString();
+    r.editionId = cv.value(QStringLiteral("EditionID")).toString();
+    r.profilePath = QDir::toNativeSeparators(qEnvironmentVariable("USERPROFILE"));
 
     wchar_t windows[MAX_PATH] = {};
     if (GetWindowsDirectoryW(windows, MAX_PATH) > 0)
-        f.windowsDir = QDir::toNativeSeparators(QString::fromWCharArray(windows));
-    f.systemDrive = orUnknown(qEnvironmentVariable("SystemDrive"));
+        r.windowsDir = QDir::toNativeSeparators(QString::fromWCharArray(windows));
+    r.systemDrive = qEnvironmentVariable("SystemDrive");
 
     const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     if (vw > 0 && vh > 0)
-        f.virtualDesktop = QStringLiteral("%1×%2").arg(vw).arg(vh);
+        r.virtualDesktop = QStringLiteral("%1×%2").arg(vw).arg(vh);
 }
 
 /// Second pass over the adapter list for the details the first pass does not need.
-void readNetworkDetail(Facts &f)
+void readNetworkDetail(Raw &r)
 {
     ULONG size = 16 * 1024;
     QByteArray buffer(int(size), Qt::Uninitialized);
@@ -980,11 +1182,13 @@ void readNetworkDetail(Facts &f)
                     linkLocal = QString::fromWCharArray(text);
                 continue;
             }
-            f.ipv6 = QString::fromWCharArray(text);
+            r.ipv6 = QString::fromWCharArray(text);
             break;
         }
-        if (f.ipv6.isEmpty())
-            f.ipv6 = linkLocal;
+        // Into an empty string this time. The Facts field this used to write into starts
+        // at "—", so the emptiness test never held and the link-local fallback was dead.
+        if (r.ipv6.isEmpty())
+            r.ipv6 = linkLocal;
 
         // Every gateway, not only the first: on a dual-stack link the first entry is
         // often the IPv6 router, and reading only that one showed no IPv4 gateway at all.
@@ -995,17 +1199,260 @@ void readNetworkDetail(Facts &f)
             auto *v4 = reinterpret_cast<sockaddr_in *>(g);
             wchar_t text[INET6_ADDRSTRLEN] = {};
             if (InetNtopW(AF_INET, &v4->sin_addr, text, INET6_ADDRSTRLEN)) {
-                f.gateway = QString::fromWCharArray(text);
+                r.gateway = QString::fromWCharArray(text);
                 break;
             }
         }
         first = false;
     }
-    if (adapters > 0)
-        f.adapterCount = Locale::tr(QStringLiteral("sys.bagdastirici")).arg(adapters);
+    r.adapterCount = adapters;
 }
 
 #endif // Q_OS_WIN
+
+/// One pass over the machine. Everything collect() used to do in place, minus the words.
+Raw readRaw()
+{
+    Raw r;
+#ifdef Q_OS_WIN
+    readSystem(r);
+    readUser(r);
+    readHardware(r);
+    readSession(r);
+    readDisplays(r);
+    readNetwork(r);
+    readPower(r);
+    readSecurity(r);
+    readVolumes(r);
+    readFirmware(r);
+    readSoftware(r);
+    readLocale(r);
+    readIdentity(r);
+    readNetworkDetail(r);
+#else
+    r.product = QSysInfo::prettyProductName();
+    r.version = QSysInfo::productVersion();
+    r.computerName = QSysInfo::machineHostName().toUpper();
+#endif
+    r.filled = true;
+    return r;
+}
+
+/// The readings as sentences, in whatever language is in use at the moment of asking.
+/// Every Locale::tr() in the module is here.
+Facts format(const Raw &r)
+{
+    Facts f;
+
+    // ---- Sistem -----------------------------------------------------------
+    f.osName = orUnknown(r.product);
+    f.version = orUnknown(r.version);
+    f.installDate = orUnknown(r.installDate);
+    if (r.secureBoot.isValid())
+        f.secureBoot = r.secureBoot.toInt() ? Locale::tr(QStringLiteral("sys.acik"))
+                                            : Locale::tr(QStringLiteral("sys.kapali"));
+    f.tpm = r.tpm == 2 ? QStringLiteral("2.0")
+            : r.tpm == 1 ? QStringLiteral("1.2")
+                         : Locale::tr(QStringLiteral("sys.none"));
+    f.elevated = r.elevated;
+    f.computerName = orUnknown(r.computerName);
+
+#ifdef Q_OS_WIN
+    // ---- Kullanıcı --------------------------------------------------------
+    f.userName = orUnknown(r.userName);
+    f.microsoftAccount = Locale::tr(r.microsoftAccount ? QStringLiteral("sys.bagli")
+                                                       : QStringLiteral("sys.bagliDegil"));
+    const QString scope = r.microsoftAccount ? QStringLiteral("Microsoft")
+                                             : Locale::tr(QStringLiteral("sys.yerel"));
+    f.accountType = QStringLiteral("%1 · %2").arg(scope, elevationLabel(r.elevated));
+    f.activePolicies = QString::number(r.policies);
+
+    // ---- Donanım ----------------------------------------------------------
+    f.cpu = orUnknown(r.cpu);
+
+    if (r.haveMemory) {
+        QString text = formatBytes(r.memoryInstalled);
+        if (!r.memoryKind.isEmpty())
+            text += QLatin1Char(' ') + r.memoryKind;
+
+        // …and what the OS can actually see, when that is a different number once rounded.
+        // Windows' own System page writes "32.0 GB (31.7 GB usable)" for the same reason.
+        //
+        // Only when it differs after rounding, because on most machines it does not and a
+        // parenthesis that always says the same thing as the figure beside it is noise. But
+        // where it does differ the silence is worse: this row is labelled "Bellek", not
+        // "Takılı", and the Kullanımda and Boşta rows two blocks away are computed from the
+        // visible figure — so an APU that keeps 2 GB would say 16 GB here and account for
+        // 14 GB there, with nothing on screen explaining the gap.
+        if (formatBytes(r.memoryInstalled) != formatBytes(r.memoryVisible))
+            text += QStringLiteral(" (%1)").arg(
+                Locale::tr(QStringLiteral("sys.kullanilabilir")).arg(formatBytes(r.memoryVisible)));
+        f.memory = text;
+
+        f.memoryInUse = formatBytes(r.memoryInUse);
+        f.memoryFree = formatBytes(r.memoryFree);
+        f.pageFile = r.pageFile > 0 ? formatBytes(r.pageFile) : Locale::tr(QStringLiteral("sys.none"));
+    }
+    if (r.memorySlots > 0)
+        f.memorySlots = Locale::tr(QStringLiteral("sys.slotsFilled"))
+                            .arg(r.memorySlotsFilled)
+                            .arg(r.memorySlots);
+
+    f.adapters = r.adapters;
+    if (!f.adapters.isEmpty()) {
+        // The one-line summaries the rest of Facts still offers, both taken from the same
+        // entry — the adapter driving the desktop, which displayAdapters() sorts first — so
+        // that the pair 0.9.10 got from two unrelated places can no longer disagree.
+        const Facts::Adapter &primary = f.adapters.constFirst();
+        f.gpu = primary.memory.isEmpty()
+                    ? primary.name
+                    : QStringLiteral("%1 · %2").arg(primary.name, primary.memory);
+        if (!primary.driver.isEmpty())
+            f.graphicsDriver = primary.driver;
+    }
+
+    if (r.haveSystemDrive) {
+        const QString size = formatBytes(r.systemDriveTotal);
+        const QString free = Locale::tr(QStringLiteral("sys.bosTek")).arg(formatBytes(r.systemDriveFree));
+        f.storage = r.systemDriveBus.isEmpty()
+                        ? QStringLiteral("%1 · %2").arg(size, free)
+                        : QStringLiteral("%1 %2 · %3").arg(r.systemDriveBus, size, free);
+    }
+
+    f.motherboard = orUnknown(r.motherboard);
+    f.bios = orUnknown(r.bios);
+
+    // ---- Oturum -----------------------------------------------------------
+    f.uptime = uptimeString();
+    f.lastBoot = friendlyDateTime(r.bootTime);
+    f.lastLogon = friendlyDateTime(r.lastLogon);
+    f.pendingRestart = Locale::tr(r.rebootPending ? QStringLiteral("sys.yes") : QStringLiteral("sys.no"));
+
+    // ---- Ekran ------------------------------------------------------------
+    if (r.displays > 0)
+        f.displayCount = Locale::tr(QStringLiteral("sys.ekran")).arg(r.displays);
+    f.resolution = orUnknown(r.resolution);
+    f.colorDepth = orUnknown(r.colorDepth);
+    // Through the table: the percent sign goes before the number in Turkish and after it
+    // almost everywhere else.
+    if (r.dpiPercent > 0)
+        f.dpiScale = Locale::tr(QStringLiteral("sys.percentValue")).arg(r.dpiPercent);
+
+    // ---- Ağ ---------------------------------------------------------------
+    if (r.haveAdapter) {
+        f.adapter = orUnknown(r.adapter);
+        f.ipv4 = orUnknown(r.ipv4);
+        f.macAddress = orUnknown(r.macAddress);
+        f.linkSpeed = orUnknown(r.linkSpeed);
+        f.dnsServer = orUnknown(r.dnsServer);
+        f.domain = r.dnsSuffix.isEmpty() ? Locale::tr(QStringLiteral("sys.calismaGrubu")) : r.dnsSuffix;
+    }
+    f.ipv6 = orUnknown(r.ipv6);
+    f.gateway = orUnknown(r.gateway);
+    if (r.adapterCount > 0)
+        f.adapterCount = Locale::tr(QStringLiteral("sys.bagdastirici")).arg(r.adapterCount);
+
+    // ---- Güç --------------------------------------------------------------
+    if (r.havePower) {
+        f.powerSource = r.acLineStatus == 1   ? Locale::tr(QStringLiteral("sys.sebeke"))
+                        : r.acLineStatus == 0 ? Locale::tr(QStringLiteral("sys.onBattery"))
+                                              : Unknown;
+
+        if (r.batteryFlag == 128 || r.batteryPercent == 255) {
+            f.battery = Locale::tr(QStringLiteral("sys.none"));
+        } else {
+            const QString state = (r.batteryFlag & 8)   ? Locale::tr(QStringLiteral("sys.sarjOluyor"))
+                                  : r.acLineStatus == 1 ? Locale::tr(QStringLiteral("sys.batteryFull"))
+                                                        : Locale::tr(QStringLiteral("sys.kullanimda"));
+            f.battery = Locale::tr(QStringLiteral("sys.percentValue")).arg(int(r.batteryPercent))
+                        + QStringLiteral(" · ") + state;
+        }
+    }
+    f.powerPlan = orUnknown(r.powerPlan);
+
+    // ---- Güvenlik ---------------------------------------------------------
+    // An unreadable Real-Time Protection key is tamper protection working as intended —
+    // reported as such rather than guessed as "off".
+    f.defender = r.defenderRealtime.isValid() ? onOff(r.defenderRealtime, /*invert=*/true)
+                                              : Locale::tr(QStringLiteral("sys.korumali"));
+    f.firewall = onOff(r.firewall);
+    if (!r.smartScreen.isEmpty())
+        f.smartScreen = r.smartScreen.compare(QStringLiteral("Off"), Qt::CaseInsensitive) == 0
+                            ? Locale::tr(QStringLiteral("sys.kapali"))
+                            : Locale::tr(QStringLiteral("sys.acik"));
+    f.coreIsolation = onOff(r.coreIsolation);
+    f.virtualization = onOff(r.virtualization);
+
+    // ---- Depolama ---------------------------------------------------------
+    for (const Raw::Volume &volume : r.volumes) {
+        const qreal total = qreal(volume.total);
+        const qreal free = qreal(volume.free);
+
+        Facts::Volume entry;
+        entry.name = volume.name;
+        entry.used = total > 0.0 ? qBound(0.0, (total - free) / total, 1.0) : 0.0;
+        entry.detail = Locale::tr(QStringLiteral("sys.bos"))
+                           .arg(formatBytes(volume.total), formatBytes(volume.free));
+        if (!volume.fileSystem.isEmpty())
+            entry.detail.prepend(volume.fileSystem + QStringLiteral(" · "));
+        f.volumes.append(entry);
+    }
+
+    // ---- Bellenim ---------------------------------------------------------
+    f.manufacturer = orUnknown(r.manufacturer);
+    f.model = orUnknown(r.model);
+    f.biosVendor = orUnknown(r.biosVendor);
+    f.biosDate = orUnknown(r.biosDate);
+    f.smbios = orUnknown(r.smbios);
+    f.bootMode = r.legacyBoot ? Locale::tr(QStringLiteral("sys.bootMode.legacy"))
+                              : QStringLiteral("UEFI");
+
+    // ---- İşlemci ayrıntısı ------------------------------------------------
+    f.cpuVendor = orUnknown(r.cpuVendor);
+    f.cpuBaseClock = orUnknown(r.cpuBaseClock);
+    f.cpuArchitecture = orUnknown(r.cpuArchitecture);
+    f.cpuVirtualization = Locale::tr(r.cpuVirtualization ? QStringLiteral("sys.acik")
+                                                         : QStringLiteral("sys.kapali"));
+
+    // ---- Yazılım ----------------------------------------------------------
+    f.installedPrograms = Locale::tr(QStringLiteral("sys.kayit")).arg(r.installed);
+    f.startupEntries = Locale::tr(QStringLiteral("sys.giris")).arg(r.startup);
+    f.dotNet = orUnknown(r.dotNet);
+    f.powerShell = orUnknown(r.powerShell);
+    f.defaultBrowser = orUnknown(r.defaultBrowser);
+
+    // ---- Zaman & bölge ----------------------------------------------------
+    f.timeZone = orUnknown(r.timeZone);
+    f.ntpServer = orUnknown(r.ntpServer);
+    f.locale = orUnknown(r.locale);
+    f.keyboardLayout = orUnknown(r.keyboardLayout);
+
+    // ---- Ek alanlar -------------------------------------------------------
+    f.buildBranch = orUnknown(r.buildBranch);
+    f.editionId = orUnknown(r.editionId);
+    f.profilePath = orUnknown(r.profilePath);
+    f.windowsDir = orUnknown(r.windowsDir);
+    f.systemDrive = orUnknown(r.systemDrive);
+    f.virtualDesktop = orUnknown(r.virtualDesktop);
+#endif
+
+    // The elevation word is deliberately NOT baked in here: only the language-independent
+    // part is stored, and SysInfo::titleBarSummary() adds the rest each time it is asked,
+    // so the title bar retranslates like everything else.
+    QStringList summary;
+    if (f.osName != Unknown)
+        summary << f.osName;
+    if (f.version != Unknown)
+        summary << f.version.section(QStringLiteral(" · "), -1);
+    f.titleBarSummary = summary.join(QStringLiteral(" · "));
+
+    return f;
+}
+
+QString formatCount(quint64 n)
+{
+    return QLocale().toString(qulonglong(n));
+}
 
 } // namespace
 
@@ -1076,180 +1523,15 @@ int buildNumber()
     return build;
 }
 
-Facts collect()
+Facts collect(Refresh refresh)
 {
-    Facts f;
-
-#ifdef Q_OS_WIN
-    // ---- Sistem -----------------------------------------------------------
-    QSettings cv = hklm(QStringLiteral("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"));
-
-    QString product = cv.value(QStringLiteral("ProductName")).toString();
-    const int build = cv.value(QStringLiteral("CurrentBuildNumber")).toString().toInt();
-    // The registry still says "Windows 10" on Windows 11; the build number is the truth.
-    if (build >= 22000)
-        product.replace(QStringLiteral("Windows 10"), QStringLiteral("Windows 11"));
-    f.osName = orUnknown(product);
-
-    const QString display = cv.value(QStringLiteral("DisplayVersion")).toString();
-    const int ubr = cv.value(QStringLiteral("UBR")).toInt();
-    const QString buildString = ubr > 0 ? QStringLiteral("%1.%2").arg(build).arg(ubr)
-                                        : QString::number(build);
-    f.version = display.isEmpty() ? buildString : QStringLiteral("%1 · %2").arg(display, buildString);
-
-    const uint installSecs = cv.value(QStringLiteral("InstallDate")).toUInt();
-    if (installSecs > 0)
-        f.installDate = QDateTime::fromSecsSinceEpoch(installSecs).toString(QStringLiteral("dd.MM.yyyy"));
-
-    QSettings secureBoot = hklm(QStringLiteral("SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State"));
-    const QVariant sb = secureBoot.value(QStringLiteral("UEFISecureBootEnabled"));
-    if (sb.isValid())
-        f.secureBoot = sb.toInt() ? Locale::tr(QStringLiteral("sys.acik")) : Locale::tr(QStringLiteral("sys.kapali"));
-
-    f.tpm = tpmVersion();
-
-    // ---- Kullanıcı --------------------------------------------------------
-    f.elevated = isElevated();
-    f.userName = orUnknown(qEnvironmentVariable("USERNAME"));
-    f.computerName = orUnknown(QSysInfo::machineHostName().toUpper());
-
-    QSettings identity = hkcu(QStringLiteral("SOFTWARE\\Microsoft\\IdentityCRL\\UserExtendedProperties"));
-    f.microsoftAccount = identity.childGroups().isEmpty() ? Locale::tr(QStringLiteral("sys.bagliDegil"))
-                                                          : Locale::tr(QStringLiteral("sys.bagli"));
-
-    const QString scope = f.microsoftAccount == Locale::tr(QStringLiteral("sys.bagli")) ? QStringLiteral("Microsoft")
-                                                                       : Locale::tr(QStringLiteral("sys.yerel"));
-    f.accountType = QStringLiteral("%1 · %2").arg(scope, elevationLabel(f.elevated));
-
-    const int policies = countPolicyValues(QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies"))
-                         + countPolicyValues(QStringLiteral("HKEY_CURRENT_USER\\Software\\Policies"));
-    f.activePolicies = QString::number(policies);
-
-    // ---- Donanım ----------------------------------------------------------
-    QSettings cpuKey = hklm(QStringLiteral("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"));
-    QString cpuName = cpuKey.value(QStringLiteral("ProcessorNameString")).toString().trimmed();
-    cpuName.remove(QStringLiteral("(R)")).remove(QStringLiteral("(TM)")).remove(QStringLiteral("CPU"));
-    cpuName = cpuName.simplified();
-    if (!cpuName.isEmpty()) {
-        const CoreCounts cores = coreCounts();
-        f.cpu = cores.physical > 0
-                    ? QStringLiteral("%1 · %2C/%3T").arg(cpuName).arg(cores.physical).arg(cores.logical)
-                    : cpuName;
-    }
-
-    MEMORYSTATUSEX mem{};
-    mem.dwLength = sizeof(mem);
-    if (GlobalMemoryStatusEx(&mem)) {
-        const MemoryModules &modules = memoryModules();
-
-        // ullTotalPhys is what the OS can address, not what is plugged in. Measured on the
-        // developer's laptop: 34,048,495,616 bytes against 34,359,738,368 installed, the
-        // 297 MiB difference being what the firmware and the integrated graphics keep. That
-        // gap happens to round away here; a machine whose APU carves out 2 GB would have
-        // shown "15 GB" beside 16 GB of memory. The type 17 sum is the installed figure.
-        //
-        // It is only believed when it is at least the visible figure: installed memory
-        // cannot be less than what the OS is already using, so a table that says otherwise
-        // is not one to report from. That also covers the virtual machine with no type 17
-        // at all, where the sum is zero.
-        const quint64 visible = mem.ullTotalPhys;
-        const quint64 installed = modules.installedBytes >= visible ? modules.installedBytes : visible;
-
-        QString text = formatBytes(installed);
-        if (!modules.kind.isEmpty())
-            text += QLatin1Char(' ') + modules.kind;
-
-        // …and what the OS can actually see, when that is a different number once rounded.
-        // Windows' own System page writes "32.0 GB (31.7 GB usable)" for the same reason.
-        //
-        // Only when it differs after rounding, because on most machines it does not and a
-        // parenthesis that always says the same thing as the figure beside it is noise. But
-        // where it does differ the silence is worse: this row is labelled "Bellek", not
-        // "Takılı", and the Kullanımda and Boşta rows two blocks away are computed from the
-        // visible figure — so an APU that keeps 2 GB would say 16 GB here and account for
-        // 14 GB there, with nothing on screen explaining the gap.
-        if (formatBytes(installed) != formatBytes(visible))
-            text += QStringLiteral(" (%1)").arg(
-                Locale::tr(QStringLiteral("sys.kullanilabilir")).arg(formatBytes(visible)));
-
-        f.memory = text;
-    }
-
-    f.adapters = displayAdapters();
-    if (!f.adapters.isEmpty()) {
-        // The one-line summaries the rest of Facts still offers, both taken from the same
-        // entry — the adapter driving the desktop, which displayAdapters() sorts first — so
-        // that the pair 0.9.10 got from two unrelated places can no longer disagree.
-        const Facts::Adapter &primary = f.adapters.constFirst();
-        f.gpu = primary.memory.isEmpty()
-                    ? primary.name
-                    : QStringLiteral("%1 · %2").arg(primary.name, primary.memory);
-        if (!primary.driver.isEmpty())
-            f.graphicsDriver = primary.driver;
-    }
-
-    {
-        const QStorageInfo storage = QStorageInfo::root();
-        if (storage.isValid()) {
-            const QString bus = systemDriveBus();
-            const QString size = formatBytes(quint64(storage.bytesTotal()));
-            const QString free = Locale::tr(QStringLiteral("sys.bosTek"))
-                                     .arg(formatBytes(quint64(storage.bytesAvailable())));
-            f.storage = bus.isEmpty() ? QStringLiteral("%1 · %2").arg(size, free)
-                                      : QStringLiteral("%1 %2 · %3").arg(bus, size, free);
-        }
-    }
-
-    QSettings biosKey = hklm(QStringLiteral("HARDWARE\\DESCRIPTION\\System\\BIOS"));
-    const QString boardVendor = biosKey.value(QStringLiteral("BaseBoardManufacturer")).toString().trimmed();
-    const QString boardName = biosKey.value(QStringLiteral("BaseBoardProduct")).toString().trimmed();
-    if (!boardName.isEmpty())
-        f.motherboard = boardVendor.isEmpty() ? boardName : QStringLiteral("%1 %2").arg(boardVendor, boardName);
-
-    const QString biosVersion = biosKey.value(QStringLiteral("BIOSVersion")).toString().trimmed();
-    if (!biosVersion.isEmpty()) {
-        QSettings secure = hklm(QStringLiteral("SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State"));
-        const bool uefi = secure.value(QStringLiteral("UEFISecureBootEnabled")).isValid();
-        f.bios = uefi ? QStringLiteral("%1 · UEFI").arg(biosVersion) : biosVersion;
-    }
-
-    // ---- Oturum -----------------------------------------------------------
-    const qint64 uptimeMs = qint64(GetTickCount64());
-    f.uptime = uptimeString();
-    f.lastBoot = friendlyDateTime(QDateTime::currentDateTime().addMSecs(-uptimeMs));
-    f.lastLogon = friendlyDateTime(lastLogonTime());
-    f.pendingRestart = Locale::tr(rebootPending() ? QStringLiteral("sys.yes") : QStringLiteral("sys.no"));
-
-    readDisplays(f);
-    readNetwork(f);
-    readPower(f);
-    readSecurity(f);
-    readVolumes(f);
-    readFirmware(f);
-    readProcessorDetail(f);
-    readMemoryDetail(f);
-    readSoftware(f);
-    readLocale(f);
-    readIdentity(f);
-    readNetworkDetail(f);
-#else
-    f.osName = QSysInfo::prettyProductName();
-    f.version = QSysInfo::productVersion();
-    f.computerName = QSysInfo::machineHostName().toUpper();
-#endif
-
-    // The elevation word is deliberately NOT baked in here: these facts are probed once at
-    // startup, while the interface language can change at any moment afterwards. Only the
-    // language-independent part is stored; SysInfo::titleBarSummary() adds the rest each
-    // time it is asked, so a language switch retranslates it like everything else.
-    QStringList summary;
-    if (f.osName != Unknown)
-        summary << f.osName;
-    if (f.version != Unknown)
-        summary << f.version.section(QStringLiteral(" · "), -1);
-    f.titleBarSummary = summary.join(QStringLiteral(" · "));
-
-    return f;
+    // Process-wide, and read from the GUI thread only — see the header. The first call
+    // pays for the machine; a language switch, which is what every later call is, pays
+    // for the formatting and nothing else.
+    static Raw cached;
+    if (refresh == Refresh::Yes || !cached.filled)
+        cached = readRaw();
+    return format(cached);
 }
 
 QString elevationLabel(bool elevated)

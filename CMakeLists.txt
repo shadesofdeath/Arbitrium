@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(Arbitrium VERSION 0.15.2 LANGUAGES CXX)
+# C as well as C++, for the one C file in the tree: src/thirdparty/tweetnacl.c, the
+# Ed25519 arithmetic the updater verifies release signatures with. Vendored as the C it
+# was written in rather than renamed .cpp, so it stays byte-for-byte the published file.
+project(Arbitrium VERSION 0.16.0 LANGUAGES C CXX)
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
@@ -8,8 +11,8 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets Svg Network)
-find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets Svg Network)
+find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets Svg Network Concurrent)
+find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets Svg Network Concurrent)
 
 set(PROJECT_SOURCES
     src/main.cpp
@@ -19,6 +22,10 @@ set(PROJECT_SOURCES
     src/css.h                         src/css.cpp
     src/console.h                     src/console.cpp
     src/winpaths.h                    src/winpaths.cpp
+    src/scratch.h                     src/scratch.cpp
+    src/ed25519.h                     src/ed25519.cpp
+    src/releasekey.h
+    src/thirdparty/tweetnacl.h        src/thirdparty/tweetnacl.c
     src/progress.h
     src/icons.h                       src/icons.cpp
     src/catalog.h                     src/catalog.cpp
@@ -148,12 +155,16 @@ if(WIN32)
             "Update FILEVERSION, PRODUCTVERSION, FileVersion and ProductVersion in app.rc.")
     endif()
 
-    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/resources/Arbitrium.manifest" ARBITRIUM_MANIFEST)
-    if(NOT ARBITRIUM_MANIFEST MATCHES "version=\"${PROJECT_VERSION}\\.0\"")
-        message(FATAL_ERROR
-            "resources/Arbitrium.manifest does not carry version ${PROJECT_VERSION}.0. "
-            "Update the assemblyIdentity version.")
-    endif()
+    # Both manifests, not only the one this configuration embeds: the asInvoker one is
+    # picked by a build nobody runs before a release, which is how it would drift unseen.
+    foreach(_manifest resources/Arbitrium.manifest resources/Arbitrium.asinvoker.manifest)
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${_manifest}" ARBITRIUM_MANIFEST)
+        if(NOT ARBITRIUM_MANIFEST MATCHES "version=\"${PROJECT_VERSION}\\.0\"")
+            message(FATAL_ERROR
+                "${_manifest} does not carry version ${PROJECT_VERSION}.0. "
+                "Update the assemblyIdentity version.")
+        endif()
+    endforeach()
 endif()
 
 if(${QT_VERSION_MAJOR} GREATER_EQUAL 6)
@@ -191,6 +202,7 @@ target_link_libraries(Arbitrium PRIVATE
     Qt${QT_VERSION_MAJOR}::Widgets
     Qt${QT_VERSION_MAJOR}::Svg
     Qt${QT_VERSION_MAJOR}::Network
+    Qt${QT_VERSION_MAJOR}::Concurrent
 )
 
 # Win32 bits used by src/sysinfo.cpp and src/monitor.cpp. TBS and netapi32 are loaded
@@ -253,6 +265,12 @@ endif()
 if(NOT MSVC)
     target_compile_options(Arbitrium PRIVATE -Wall -Wextra -Wshadow)
 endif()
+
+# TweetNaCl is compiled as published, and as published it has five signed/unsigned
+# comparisons -Wextra points at. Silencing them for this one file keeps the zero-warning
+# state above meaningful for the code that is actually this project's.
+set_source_files_properties(src/thirdparty/tweetnacl.c PROPERTIES
+    COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>")
 
 # Copy the Qt runtime next to the executable after every link.
 #
