@@ -238,6 +238,130 @@ QString resolve(const QString &program)
     return QString();
 }
 
+RunResult runFileAndWait(const QString &program, const QString &arguments, int timeoutMs)
+{
+    RunResult result;
+
+#ifdef Q_OS_WIN
+    if (program.trimmed().isEmpty()) {
+        result.summaryKey = QStringLiteral("ti.err.noTarget");
+        return result;
+    }
+    if (!Registry::isElevated()) {
+        result.summaryKey = QStringLiteral("ti.err.notElevated");
+        return result;
+    }
+    const QString target = resolve(program);
+    if (target.isEmpty()) {
+        result.summaryKey = QStringLiteral("ti.err.notFound");
+        result.detail = QDir::toNativeSeparators(program);
+        return result;
+    }
+    result.program = target;
+
+    enablePrivilege(SE_DEBUG_NAME);
+
+    QString error;
+    const DWORD tiPid = startTrustedInstaller(&error);
+    if (!tiPid) {
+        result.summaryKey = error.isEmpty() ? QStringLiteral("ti.err.notRunning")
+                                            : QStringLiteral("ti.err.service");
+        result.detail = error;
+        return result;
+    }
+
+    HANDLE tiProcess = OpenProcess(PROCESS_CREATE_PROCESS, FALSE, tiPid);
+    if (!tiProcess) {
+        result.summaryKey = QStringLiteral("ti.err.open");
+        result.detail = win32Message(GetLastError());
+        return result;
+    }
+
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    auto *attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(
+        HeapAlloc(GetProcessHeap(), 0, attrSize));
+
+    const bool initialised = attrList != nullptr
+                             && InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize);
+    const bool prepared = initialised
+                          && UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                                                       &tiProcess, sizeof(tiProcess), nullptr, nullptr);
+    if (!prepared) {
+        result.summaryKey = QStringLiteral("ti.err.prepare");
+        result.detail = win32Message(GetLastError());
+        if (initialised)
+            DeleteProcThreadAttributeList(attrList);
+        if (attrList)
+            HeapFree(GetProcessHeap(), 0, attrList);
+        CloseHandle(tiProcess);
+        return result;
+    }
+
+    // The program directly, with its arguments — this path is for an executable (powershell)
+    // the caller has already resolved, never a document, so there is no cmd wrapper to run.
+    QString commandLine = QLatin1Char('"') + QDir::toNativeSeparators(target) + QLatin1Char('"');
+    if (!arguments.isEmpty())
+        commandLine += QLatin1Char(' ') + arguments;
+    std::wstring cmdBuffer = commandLine.toStdWString();
+    cmdBuffer.push_back(L'\0');
+
+    const std::wstring dirBuffer = QDir::toNativeSeparators(QFileInfo(target).absolutePath()).toStdWString();
+
+    wchar_t desktop[] = L"WinSta0\\Default";
+
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.lpDesktop = desktop;
+    startup.lpAttributeList = attrList;
+
+    PROCESS_INFORMATION info{};
+    const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+
+    const BOOL created = CreateProcessW(
+        nullptr, cmdBuffer.data(), nullptr, nullptr, FALSE, flags, nullptr,
+        dirBuffer.empty() ? nullptr : dirBuffer.c_str(),
+        reinterpret_cast<LPSTARTUPINFOW>(&startup), &info);
+
+    if (created) {
+        result.launched = true;
+        CloseHandle(info.hThread);
+        const DWORD waited = WaitForSingleObject(info.hProcess, timeoutMs < 0 ? INFINITE : DWORD(timeoutMs));
+        if (waited == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(info.hProcess, &code)) {
+                result.finished = true;
+                result.exitCode = code;
+                result.ok = code == 0;
+            } else {
+                result.summaryKey = QStringLiteral("ti.err.exit");
+                result.detail = win32Message(GetLastError());
+            }
+        } else {
+            // Still running when the wait ran out, or the wait itself failed. The process
+            // is left to finish on its own — a half-applied Defender toggle is better than
+            // a killed one — and the caller is told it did not complete.
+            result.summaryKey = QStringLiteral("ti.err.timeout");
+        }
+        CloseHandle(info.hProcess);
+    } else {
+        result.summaryKey = QStringLiteral("ti.err.create");
+        result.detail = win32Message(GetLastError());
+    }
+
+    DeleteProcThreadAttributeList(attrList);
+    HeapFree(GetProcessHeap(), 0, attrList);
+    CloseHandle(tiProcess);
+#else
+    Q_UNUSED(program);
+    Q_UNUSED(arguments);
+    Q_UNUSED(timeoutMs);
+    result.summaryKey = QStringLiteral("ti.err.windowsOnly");
+#endif
+
+    return result;
+}
+
 Result launch(const QString &program, const QString &arguments, const QString &workingDir)
 {
     Result result;

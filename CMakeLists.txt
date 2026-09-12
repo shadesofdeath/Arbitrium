@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 # C as well as C++, for the one C file in the tree: src/thirdparty/tweetnacl.c, the
 # Ed25519 arithmetic the updater verifies release signatures with. Vendored as the C it
 # was written in rather than renamed .cpp, so it stays byte-for-byte the published file.
-project(Arbitrium VERSION 0.16.0 LANGUAGES C CXX)
+project(Arbitrium VERSION 0.17.0 LANGUAGES C CXX)
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)

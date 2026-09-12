@@ -78,6 +78,7 @@ ActionCatalog::ActionCatalog()
             action.name = ao.value(QStringLiteral("name")).toString();
             action.desc = ao.value(QStringLiteral("desc")).toString();
             action.reversible = ao.value(QStringLiteral("reversible")).toBool();
+            action.trustedInstaller = ao.value(QStringLiteral("trustedInstaller")).toBool();
             action.note = ao.value(QStringLiteral("note")).toString();
 
             const QJsonArray run = ao.value(QStringLiteral("run")).toArray();

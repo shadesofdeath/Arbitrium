@@ -21,6 +21,15 @@ struct Action
     QString name;
     QString desc;
     bool reversible = false;   ///< there is a documented way back, described in `note`
+
+    /// Run the script under the TrustedInstaller account rather than this app's own
+    /// (administrator) token. A handful of actions touch registry keys Windows locks to
+    /// TrustedInstaller — the Defender service keys under CurrentControlSet\Services are
+    /// the case that needs it, where even an elevated administrator is refused a write.
+    /// ActionEngine routes such an action through TrustedInstaller::runFileAndWait()
+    /// instead of a plain elevated QProcess. Off for every ordinary action.
+    bool trustedInstaller = false;
+
     QString note;              ///< the caveat the confirmation spells out
     QStringList run;           ///< PowerShell, one line per entry
 

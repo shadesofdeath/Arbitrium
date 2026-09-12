@@ -2762,6 +2762,77 @@
      ]
     },
     {
+     "title": "Edge güncellemeleri",
+     "tweaks": [
+      {
+       "id": "upd-edge-update-disable",
+       "name": "Microsoft Edge güncellemelerini kapat",
+       "desc": "Microsoft Edge'in kendi kendine güncellenmesini durduran EdgeUpdate ilkelerini yazar. UpdateDefault ilkesi güncelleyiciye hiçbir kanalı (Kararlı, Beta, Dev, Canary) güncellememesini söyler, otomatik denetim aralığı sıfırlanır ve elle güncelleme denetimi kapatılır. Edge kurulu kalır ve elle 'Edge hakkında' sayfasından güncelleme yine denenebilir. Kapatınca yazılan bütün ilke değerleri geri alınır. edgeupdate ve edgeupdatem güncelleme hizmetlerini de kapatmak isterseniz Hizmetler sayfasından yapabilirsiniz. Güncellemeleri kapalı tutmak Edge'i güvenlik yamaları almadan bırakır.",
+       "reg": [
+        {
+         "hive": "HKLM",
+         "path": "SOFTWARE\\Policies\\Microsoft\\EdgeUpdate",
+         "value": "UpdateDefault",
+         "type": "DWORD",
+         "on": "0",
+         "off": "DELETE"
+        },
+        {
+         "hive": "HKLM",
+         "path": "SOFTWARE\\Policies\\Microsoft\\EdgeUpdate",
+         "value": "AutoUpdateCheckPeriodMinutes",
+         "type": "DWORD",
+         "on": "0",
+         "off": "DELETE"
+        },
+        {
+         "hive": "HKLM",
+         "path": "SOFTWARE\\Policies\\Microsoft\\EdgeUpdate",
+         "value": "DisableAutoUpdateChecksCheckboxValue",
+         "type": "DWORD",
+         "on": "1",
+         "off": "DELETE"
+        },
+        {
+         "hive": "HKLM",
+         "path": "SOFTWARE\\Policies\\Microsoft\\EdgeUpdate",
+         "value": "Update{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}",
+         "type": "DWORD",
+         "on": "0",
+         "off": "DELETE"
+        },
+        {
+         "hive": "HKLM",
+         "path": "SOFTWARE\\Policies\\Microsoft\\EdgeUpdate",
+         "value": "Update{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}",
+         "type": "DWORD",
+         "on": "0",
+         "off": "DELETE"
+        },
+        {
+         "hive": "HKLM",
+         "path": "SOFTWARE\\Policies\\Microsoft\\EdgeUpdate",
+         "value": "Update{0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10}",
+         "type": "DWORD",
+         "on": "0",
+         "off": "DELETE"
+        },
+        {
+         "hive": "HKLM",
+         "path": "SOFTWARE\\Policies\\Microsoft\\EdgeUpdate",
+         "value": "Update{65C35B14-6C1D-4122-AC46-7148CC9D6497}",
+         "type": "DWORD",
+         "on": "0",
+         "off": "DELETE"
+        }
+       ],
+       "risk": "unsafe",
+       "applied": false,
+       "on": false
+      }
+     ]
+    },
+    {
      "title": "Zamanlanmış görevler",
      "tweaks": [
       {

@@ -34,6 +34,33 @@ struct Result
     QString detail;       ///< the Win32 step that failed and its message, when not ok
 };
 
+/// The outcome of runFileAndWait(): whether the process was created, whether it exited
+/// before the timeout, and its exit code when it did.
+struct RunResult
+{
+    bool ok = false;         ///< launched, ran to completion, and exited zero
+    bool launched = false;   ///< the process was created
+    bool finished = false;   ///< it exited before the timeout elapsed
+    quint32 exitCode = 0xFFFFFFFFu;
+    QString program;         ///< the file that was started
+    QString summaryKey;      ///< i18n key of the failure, when it did not launch or timed out
+    QString detail;          ///< the Win32 step that failed and its message
+};
+
+/// Runs an executable under the TrustedInstaller account and waits for it to exit,
+/// windowless. Where launch() is fire-and-forget for an interactive program, this is for a
+/// script the app must see through — it blocks until the process ends or \a timeoutMs
+/// elapses, and reports the exit code. \a program must be an executable (a script goes
+/// through powershell.exe named here as the program, with the file in \a arguments).
+///
+/// Output is deliberately not captured: a script with something to report writes it to a
+/// file both this elevated process and the TrustedInstaller child can reach — the
+/// administrators-and-SYSTEM directory Scratch::directory() hands out is exactly such a
+/// place. Windows only. Blocks for as long as the service takes to come up plus the whole
+/// run; call it from a worker thread.
+RunResult runFileAndWait(const QString &program, const QString &arguments,
+                         int timeoutMs = 300000);
+
 /// Launches \a program under the TrustedInstaller account. An executable (.exe/.com/.scr)
 /// is started directly; anything else — a script, a document, an installer — is opened
 /// through the shell as a child of a TrustedInstaller cmd, so it runs in whatever handler

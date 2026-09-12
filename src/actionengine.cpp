@@ -1,6 +1,7 @@
 #include "actionengine.h"
 #include "console.h"
 #include "scratch.h"
+#include "trustedinstaller.h"
 #include "winpaths.h"
 #include "i18n.h"
 
@@ -9,9 +10,11 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFutureWatcher>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <QtConcurrent>
 
 ActionEngine::ActionEngine(QObject *parent)
     : QObject(parent)
@@ -23,9 +26,20 @@ ActionEngine::ActionEngine(QObject *parent)
 
 void ActionEngine::run(const Action &action)
 {
-    if (m_process)
+    if (running())
         return;
 
+    // The Defender toggles are the only actions that write keys locked to TrustedInstaller,
+    // and they carry the flag that routes them there. Everything else runs with this app's
+    // own elevated token, which is all it needs.
+    if (action.trustedInstaller)
+        runAsTrustedInstaller(action);
+    else
+        runElevated(action);
+}
+
+void ActionEngine::runElevated(const Action &action)
+{
     // Resolved before the script is written, so a machine that cannot run this fails with
     // one message and no leftover file. A bare name would be resolved by QProcess against
     // PATH, in an elevated process, for a program about to be handed a script — the same
@@ -90,6 +104,74 @@ void ActionEngine::run(const Action &action)
     m_process->start();
 }
 
+void ActionEngine::runAsTrustedInstaller(const Action &action)
+{
+    const QString powershell = WinPaths::powershell();
+    if (powershell.isEmpty()) {
+        Q_EMIT finished(action.id, false, Locale::tr(QStringLiteral("err.noPowerShell")));
+        return;
+    }
+
+    QString error;
+    m_scriptPath = Scratch::writeScript(QStringLiteral("ti-action"), action.script(), &error);
+    if (m_scriptPath.isEmpty()) {
+        Q_EMIT finished(action.id, false, Locale::tr(QStringLiteral("err.scriptWrite")));
+        return;
+    }
+
+    // The TrustedInstaller child comes up with its own token, not this process's, so its
+    // output cannot be read back through a pipe the way an elevated QProcess's is. Instead
+    // the script drops its one ARB result line into a file under the same
+    // administrators-and-SYSTEM directory the script itself lives in — Scratch::directory()
+    // — and that is read once the run ends. Cleared first so a stale line from a previous
+    // run cannot be mistaken for this one's outcome.
+    const QString dir = Scratch::directory();
+    m_resultPath = dir.isEmpty() ? QString() : dir + QStringLiteral("/ti-action.result");
+    if (!m_resultPath.isEmpty())
+        QFile::remove(m_resultPath);
+
+    m_runningId = action.id;
+    m_runningName = action.name;
+
+    const QString arguments =
+        QStringLiteral("-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"")
+        + QDir::toNativeSeparators(m_scriptPath) + QLatin1Char('"');
+
+    // On a worker thread: runFileAndWait() starts the TrustedInstaller service (up to
+    // fifteen seconds) and then blocks for the whole script, neither of which belongs on
+    // the GUI thread. QtConcurrent + QFutureWatcher is the same shape tilauncherpage uses.
+    m_tiWatcher = new QFutureWatcher<TrustedInstaller::RunResult>(this);
+    connect(m_tiWatcher, &QFutureWatcherBase::finished, this,
+            &ActionEngine::onTrustedInstallerFinished);
+
+    Q_EMIT started(action.id);
+    m_tiWatcher->setFuture(QtConcurrent::run([powershell, arguments] {
+        return TrustedInstaller::runFileAndWait(powershell, arguments);
+    }));
+}
+
+void ActionEngine::logAndClear(bool ok, int exitCode, const QString &output)
+{
+    QFile log(m_logPath);
+    if (log.open(QIODevice::Append | QIODevice::Text)) {
+        QTextStream out(&log);
+        out << QDateTime::currentDateTime().toString(Qt::ISODate) << "  " << m_runningName
+            << "  (" << m_runningId << ")  exit=" << exitCode << '\n';
+        if (!output.isEmpty())
+            out << output << '\n';
+        out << "---\n";
+    }
+    Q_UNUSED(ok);
+
+    // The script has done its job; the confirmation dialog showed the text, and the log
+    // above has the outcome, so nothing is lost with it.
+    Scratch::discard(m_scriptPath);
+    m_scriptPath.clear();
+
+    m_runningId.clear();
+    m_runningName.clear();
+}
+
 void ActionEngine::onFinished(int exitCode)
 {
     if (!m_process)
@@ -101,27 +183,57 @@ void ActionEngine::onFinished(int exitCode)
     const QString output = Console::decode(m_process->readAll()).trimmed();
     const bool ok = exitCode == 0;
 
-    QFile log(m_logPath);
-    if (log.open(QIODevice::Append | QIODevice::Text)) {
-        QTextStream out(&log);
-        out << QDateTime::currentDateTime().toString(Qt::ISODate) << "  " << m_runningName
-            << "  (" << m_runningId << ")  exit=" << exitCode << '\n';
-        if (!output.isEmpty())
-            out << output << '\n';
-        out << "---\n";
-    }
-
-    // The script has done its job; the confirmation dialog showed the text, and the log
-    // above has the outcome, so nothing is lost with it.
-    Scratch::discard(m_scriptPath);
-    m_scriptPath.clear();
-
     const QString id = m_runningId;
-    m_runningId.clear();
-    m_runningName.clear();
+    logAndClear(ok, exitCode, output);
 
     m_process->deleteLater();
     m_process = nullptr;
+
+    Q_EMIT finished(id, ok, output);
+}
+
+void ActionEngine::onTrustedInstallerFinished()
+{
+    if (!m_tiWatcher)
+        return;
+
+    const TrustedInstaller::RunResult r = m_tiWatcher->result();
+
+    bool ok = false;
+    int exitCode = -1;
+    QString output;
+
+    if (!r.launched) {
+        // The TrustedInstaller launch itself failed — the service would not start, the
+        // token could not be opened. Its i18n key and Win32 detail are all there is to say.
+        output = Locale::tr(r.summaryKey);
+        if (!r.detail.isEmpty())
+            output += QStringLiteral(" — ") + r.detail;
+    } else if (!r.finished) {
+        // Launched but still running when the wait ran out. Left to finish on its own.
+        output = Locale::tr(r.summaryKey);
+    } else {
+        ok = r.ok;
+        exitCode = int(r.exitCode);
+        // The ARB line the script wrote for us, read as UTF-8 exactly as it was written.
+        if (!m_resultPath.isEmpty()) {
+            QFile file(m_resultPath);
+            if (file.open(QIODevice::ReadOnly))
+                output = QString::fromUtf8(file.readAll()).trimmed();
+        }
+        if (output.isEmpty() && !ok)
+            output = Locale::tr(QStringLiteral("actions.status.failed"));
+    }
+
+    if (!m_resultPath.isEmpty())
+        QFile::remove(m_resultPath);
+    m_resultPath.clear();
+
+    const QString id = m_runningId;
+    logAndClear(ok, exitCode, output);
+
+    m_tiWatcher->deleteLater();
+    m_tiWatcher = nullptr;
 
     Q_EMIT finished(id, ok, output);
 }

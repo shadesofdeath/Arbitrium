@@ -4,6 +4,43 @@ Bu dosya sürümler arasındaki dikkate değer değişiklikleri listeler.
 Biçim [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) temellidir ve
 proje [Semantic Versioning](https://semver.org/lang/tr/) kullanır.
 
+## [0.17.0] — 2026-09-13
+
+Popüler tweak araçlarından derlenen iki güçlü ekleme: Microsoft Edge'in kendi kendine
+güncellenmesini kapatan bir anahtar ve Windows Defender'ı bütünüyle devre dışı bırakan bir
+eylem çifti — ikincisi, uygulamanın zaten taşıdığı TrustedInstaller yetkisiyle çalışıyor.
+
+### Eklendi
+
+- **Microsoft Edge güncellemelerini kapat** — Windows Update kategorisinde yeni bir
+  "Edge güncellemeleri" bölümü ve tek bir anahtar. `HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate`
+  altına EdgeUpdate ilkelerini yazar: `UpdateDefault` = 0 (hiçbir kanal güncellenmez —
+  Kararlı, Beta, Dev ve Canary için `Update{GUID}` = 0 ile açıkça), `AutoUpdateCheckPeriodMinutes`
+  = 0 ve `DisableAutoUpdateChecksCheckboxValue` = 1. Yalnızca ilke yazar; edgeupdate ve
+  edgeupdatem güncelleme hizmetleri Hizmetler sayfasından ayrıca kapatılabilir. Anahtar
+  kapatılınca yazılan bütün değerler geri alınır. Güncellemeye dokunduğu için "önerilmez"
+  (kırmızı) olarak işaretli.
+- **Windows Defender'ı tamamen kapat / geri aç** — Eylemler sayfasında yeni bir "Güvenlik"
+  bölümü ve iki komut. Kapatma; `Policies\Microsoft\Windows Defender` altındaki ilkeleri
+  (DisableAntiSpyware, gerçek zamanlı korumanın beş değeri, Spynet), altı Defender hizmetinin
+  başlangıç türünü (WinDefend, WdNisSvc, WdNisDrv, WdFilter, WdBoot, Sense → Devre dışı) ve
+  dört zamanlanmış Defender görevini yazar; geri açma hepsini eski haline döndürür. Bu hizmet
+  anahtarları TrustedInstaller'a ait olduğundan — yönetici bile doğrudan yazamaz — komut
+  uygulamanın zaten taşıdığı TrustedInstaller yetkisiyle çalışır. Kurcalama Koruması açıksa
+  komut bunu görüp durur ve önce elle kapatılmasını ister; bu koruma açıkken hiçbir araç
+  Defender'ı kalıcı kapatamaz. Değişiklikler bir sonraki yeniden başlatmadan sonra tam
+  etkindir. Her iki komutun tam betiği, çalıştırmadan önce onay penceresinde okunabilir.
+
+### Değiştirildi
+
+- **Eylemler artık TrustedInstaller ile çalışabiliyor** — bir eylem `trustedInstaller`
+  bayrağı taşıyabiliyor; `ActionEngine` böyle bir betiği yönetici yerine TrustedInstaller
+  hesabıyla çalıştırıyor (`TrustedInstaller::runFileAndWait`), servis başlatmayı GUI'yi
+  kilitlememek için bir çalışan iş parçacığında bekliyor ve sonucu iki sürecin de erişebildiği
+  yönetici-ve-SYSTEM klasöründeki bir dosyadan okuyor. Yeni satırların ve bölümlerin çevirisi
+  on dilin hepsinde eksiksiz.
+- Sürüm 0.17.0'a yükseltildi (CMakeLists.txt, app.rc, iki manifest).
+
 ## [0.16.0] — 2026-09-07
 
 Ağacın tamamına yapılan bir incelemenin bulguları: iki gerçek veri ve durum hatası, bir avuç
